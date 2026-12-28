@@ -1,8 +1,28 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { useTransferStore } from '../src/stores/useTransferStore';
-import { webrtcService } from '../src/services/webrtc.service';
+import { createFakeOpfs } from './mocks/opfs.mock';
 import type { TransferOfferPayload } from '../src/types/transfer.types';
-import { MockFileSystemFileHandle } from './mocks/storage.mock';
+
+const opfs = vi.hoisted(() => ({ fake: null as ReturnType<typeof createFakeOpfs> | null }));
+vi.mock('../src/services/opfsClient', async () => {
+  const { createFakeOpfs: create } = await import('./mocks/opfs.mock');
+  opfs.fake = create();
+  return { opfsClient: opfs.fake.client };
+});
+
+const { useTransferStore } = await import('../src/stores/useTransferStore');
+const { webrtcService } = await import('../src/services/webrtc.service');
+const { encodeChunk } = await import('../src/services/chunkHeader');
+const { TRANSFER_PROTOCOL_VERSION } = await import('../src/types/transfer.types');
+
+function fakeOpfs() {
+  if (!opfs.fake) throw new Error('OPFS fake not initialized');
+  return opfs.fake;
+}
+
+/** A data channel message: header plus `bytes` zero bytes. */
+function chunk(fileIndex: number, offset: number, bytes: number): ArrayBuffer {
+  return encodeChunk(fileIndex, offset, new Uint8Array(bytes).buffer);
+}
 
 if (typeof Blob !== 'undefined' && !Blob.prototype.arrayBuffer) {
   Blob.prototype.arrayBuffer = function () {
@@ -18,6 +38,7 @@ if (typeof Blob !== 'undefined' && !Blob.prototype.arrayBuffer) {
 describe('TransferStore State Machine (FE-TRF)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    fakeOpfs().reset();
     if (!URL.createObjectURL) URL.createObjectURL = () => 'blob:mock-url';
     if (!URL.revokeObjectURL) URL.revokeObjectURL = () => {};
     (webrtcService as any).controlListeners?.clear?.();
@@ -169,7 +190,7 @@ describe('TransferStore State Machine (FE-TRF)', () => {
     await useTransferStore.getState().acceptOffer('offer-delay');
 
     // Send first chunk (50 bytes)
-    const chunk1 = new Uint8Array(50).buffer;
+    const chunk1 = chunk(0, 0, 50);
     for (const listener of (webrtcService as any).binaryListeners) {
       await listener(chunk1);
     }
@@ -184,7 +205,7 @@ describe('TransferStore State Machine (FE-TRF)', () => {
     expect(sendControlSpy).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'file_ack' }));
 
     // Send trailing chunk (50 bytes) -> total is now 100 bytes
-    const chunk2 = new Uint8Array(50).buffer;
+    const chunk2 = chunk(0, 50, 50);
     for (const listener of (webrtcService as any).binaryListeners) {
       await listener(chunk2);
     }
@@ -228,7 +249,7 @@ describe('TransferStore State Machine (FE-TRF)', () => {
     await useTransferStore.getState().acceptOffer('offer-timeout');
 
     // Send only 50 bytes
-    const chunk1 = new Uint8Array(50).buffer;
+    const chunk1 = chunk(0, 0, 50);
     for (const listener of (webrtcService as any).binaryListeners) {
       await listener(chunk1);
     }
@@ -275,7 +296,7 @@ describe('TransferStore State Machine (FE-TRF)', () => {
 
     // Trigger file_accept to start sending
     for (const listener of (webrtcService as any).controlListeners) {
-      await listener({ type: 'file_accept', offerId });
+      await listener({ type: 'file_accept', offerId, protocolVersion: TRANSFER_PROTOCOL_VERSION });
     }
 
     // Wait tick for send loop to enter file_ack wait
@@ -300,6 +321,9 @@ describe('TransferStore failure handling (FE-TRF-FAIL)', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    fakeOpfs().reset();
+    if (!URL.createObjectURL) URL.createObjectURL = () => 'blob:mock-url';
+    if (!URL.revokeObjectURL) URL.revokeObjectURL = () => {};
     listeners().clear();
     binary().clear();
     useTransferStore.getState().resetSessionTransfers(true);
@@ -339,7 +363,7 @@ describe('TransferStore failure handling (FE-TRF-FAIL)', () => {
     useTransferStore.setState({ pendingOffer: offer });
     await useTransferStore.getState().acceptOffer('offer-fail');
 
-    for (const listener of binary()) await listener(new Uint8Array(10).buffer);
+    for (const listener of binary()) await listener(chunk(0, 0, 10));
     for (const listener of listeners()) await listener({ type: 'file_complete', fileId: 'f1', totalBytes: 10 });
 
     expect(sendControlSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'file_ack', fileId: 'f1', status: 'error' }));
@@ -354,26 +378,23 @@ describe('TransferStore failure handling (FE-TRF-FAIL)', () => {
     vi.useFakeTimers();
     try {
       const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
-      const handle = new MockFileSystemFileHandle('slow.bin');
       let releaseDisk: () => void = () => {};
-      const diskReady = new Promise<void>((resolve) => (releaseDisk = resolve));
-      handle.mockStream.write.mockImplementation(() => diskReady);
+      fakeOpfs().state.gate = new Promise<void>((resolve) => (releaseDisk = resolve));
 
       const unsub = useTransferStore.getState().initTransferEvents();
-      // The first chunk is in flight; the second queues above the 8 MB mark, so its writeChunk waits.
-      const firstChunk = 1024;
-      const size = firstChunk + 9 * 1024 * 1024;
+      const size = 9 * 1024 * 1024 + 1024;
       const offer: TransferOfferPayload = {
         offerId: 'offer-slow',
         senderName: 'Sender',
         totalBytes: size,
-        files: [{ id: 's1', name: 'slow.bin', size, type: 'application/octet-stream', lastModified: 0, totalChunks: 2, chunkSize: size - firstChunk }],
+        files: [{ id: 's1', name: 'slow.bin', size, type: 'application/octet-stream', lastModified: 0, totalChunks: 2, chunkSize: size - 1024 }],
       };
-      useTransferStore.setState({ pendingOffer: offer });
-      await useTransferStore.getState().acceptOffer('offer-slow', handle as unknown as FileSystemFileHandle);
+      useTransferStore.setState({ pendingOffer: offer, offerStorage: { mode: 'opfs' } });
+      await useTransferStore.getState().acceptOffer('offer-slow');
 
-      const pendingWrites = [firstChunk, size - firstChunk].flatMap((bytes) =>
-        [...binary()].map((listener) => listener(new Uint8Array(bytes).buffer))
+      // The second chunk takes the unconfirmed bytes above 8 MB, so its write waits for the disk.
+      const pendingWrites = [chunk(0, 0, 1024), chunk(0, 1024, size - 1024)].flatMap((message) =>
+        [...binary()].map((listener) => listener(message))
       );
       const pendingComplete = [...listeners()].map((listener) =>
         listener({ type: 'file_complete', fileId: 's1', totalBytes: size })
@@ -382,14 +403,13 @@ describe('TransferStore failure handling (FE-TRF-FAIL)', () => {
       await vi.advanceTimersByTimeAsync(20000);
       expect(sendControlSpy).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'file_ack', status: 'error' }));
       // Finalizing waits for the disk.
-      expect(handle.mockStream.close).not.toHaveBeenCalled();
+      expect(fakeOpfs().client.close).not.toHaveBeenCalled();
 
       releaseDisk();
       await Promise.all([...pendingWrites, ...pendingComplete]);
 
-      expect(handle.mockStream.close).toHaveBeenCalled();
+      expect(fakeOpfs().client.close).toHaveBeenCalled();
       expect(sendControlSpy).toHaveBeenCalledWith({ type: 'file_ack', fileId: 's1', status: 'ok', bytesReceived: size });
-      expect(useTransferStore.getState().transfers.s1.status).toBe('completed');
       unsub();
     } finally {
       vi.useRealTimers();
@@ -415,10 +435,10 @@ describe('TransferStore failure handling (FE-TRF-FAIL)', () => {
     useTransferStore.setState({ pendingOffer: offer });
     await useTransferStore.getState().acceptOffer('offer-drop');
 
-    for (const listener of binary()) await listener(new Uint8Array(10).buffer);
+    for (const listener of binary()) await listener(chunk(0, 0, 10));
     for (const listener of listeners()) await listener({ type: 'file_complete', fileId: 'd1', totalBytes: 10 });
     // Half of the second file arrives, then a new offer is pending when the pair ends.
-    for (const listener of binary()) await listener(new Uint8Array(5).buffer);
+    for (const listener of binary()) await listener(chunk(1, 0, 5));
     useTransferStore.setState({ pendingOffer: { ...offer, offerId: 'offer-next' } });
 
     useTransferStore.getState().resetSessionTransfers(false);
@@ -431,7 +451,7 @@ describe('TransferStore failure handling (FE-TRF-FAIL)', () => {
     expect(abortSpy).toHaveBeenCalled();
 
     // Chunks that still arrive are discarded.
-    for (const listener of binary()) await listener(new Uint8Array(5).buffer);
+    for (const listener of binary()) await listener(chunk(1, 5, 5));
     expect(useTransferStore.getState().transfers.d2.transferredBytes).toBe(5);
     unsub();
   });
@@ -444,7 +464,7 @@ describe('TransferStore failure handling (FE-TRF-FAIL)', () => {
     const unsub = useTransferStore.getState().initTransferEvents();
     const offerId = (sendControlSpy.mock.calls[0][0] as { offer: { offerId: string } }).offer.offerId;
 
-    for (const listener of listeners()) await listener({ type: 'file_accept', offerId });
+    for (const listener of listeners()) await listener({ type: 'file_accept', offerId, protocolVersion: TRANSFER_PROTOCOL_VERSION });
     await new Promise((r) => setTimeout(r, 20));
 
     const { transfers, isSending } = useTransferStore.getState();
@@ -452,5 +472,301 @@ describe('TransferStore failure handling (FE-TRF-FAIL)', () => {
     expect(transfers[`${offerId}:1`].status).toBe('cancelled');
     expect(isSending).toBe(false);
     unsub();
+  });
+});
+
+describe('TransferStore protocol and private storage (FE-TRF-OPFS)', () => {
+  const listeners = () => (webrtcService as any).controlListeners as Set<(msg: unknown) => Promise<void> | void>;
+  const binary = () => (webrtcService as any).binaryListeners as Set<(message: ArrayBuffer) => Promise<void> | void>;
+  const control = async (msg: unknown) => {
+    for (const listener of listeners()) await listener(msg);
+  };
+  const data = async (message: ArrayBuffer) => {
+    for (const listener of binary()) await listener(message);
+  };
+  const meta = (id: string, name: string, size: number) => ({
+    id,
+    name,
+    size,
+    type: 'application/octet-stream',
+    lastModified: 0,
+    totalChunks: 1,
+    chunkSize: size,
+  });
+  const offerOf = (offerId: string, files: ReturnType<typeof meta>[]): TransferOfferPayload => ({
+    offerId,
+    senderName: 'Sender',
+    totalBytes: files.reduce((sum, f) => sum + f.size, 0),
+    files,
+    protocolVersion: TRANSFER_PROTOCOL_VERSION,
+  });
+  /** Lets queued promise callbacks (the export queue) run. */
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+
+  let unsub: () => void = () => {};
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    fakeOpfs().reset();
+    URL.createObjectURL = vi.fn().mockReturnValue('blob:mock-url');
+    URL.revokeObjectURL = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    listeners().clear();
+    binary().clear();
+    useTransferStore.getState().resetSessionTransfers(true);
+    unsub = useTransferStore.getState().initTransferEvents();
+  });
+
+  afterEach(() => {
+    unsub();
+    listeners().clear();
+    binary().clear();
+    useTransferStore.getState().resetSessionTransfers(true);
+  });
+
+  it('FE-TRF-20: the sender frames every chunk with its file index and offset within the agreed size', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    const sent: ArrayBuffer[] = [];
+    vi.spyOn(webrtcService, 'sendChunk').mockImplementation(async (message: ArrayBuffer) => void sent.push(message));
+    vi.spyOn(webrtcService, 'waitForBufferedAmountZero').mockResolvedValue(undefined);
+    vi.spyOn(webrtcService, 'getMaxChunkSize').mockReturnValue(1024);
+    const { decodeChunk } = await import('../src/services/chunkHeader');
+
+    await useTransferStore.getState().sendOffer([new File([new Uint8Array(3000)], 'a.bin')]);
+    const offer = (sendControlSpy.mock.calls[0][0] as { offer: TransferOfferPayload }).offer;
+    expect(offer.protocolVersion).toBe(TRANSFER_PROTOCOL_VERSION);
+
+    await control({ type: 'file_accept', offerId: offer.offerId, agreedChunkSize: 1024, protocolVersion: TRANSFER_PROTOCOL_VERSION });
+    await settle();
+
+    expect(sent.every((message) => message.byteLength <= 1024)).toBe(true);
+    const decoded = sent.map((message) => decodeChunk(message));
+    expect(decoded.map((d) => d?.fileIndex)).toEqual([0, 0, 0]);
+    expect(decoded.map((d) => d?.offset)).toEqual([0, 1012, 2024]);
+    expect(decoded.reduce((sum, d) => sum + (d?.payload.byteLength ?? 0), 0)).toBe(3000);
+  });
+
+  it('FE-TRF-21: a receiver on an older build gets no chunk and both sides see a version error', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    const sendChunkSpy = vi.spyOn(webrtcService, 'sendChunk').mockResolvedValue(undefined);
+
+    await useTransferStore.getState().sendOffer([new File(['abc'], 'a.txt')]);
+    const offerId = (sendControlSpy.mock.calls[0][0] as { offer: TransferOfferPayload }).offer.offerId;
+    await control({ type: 'file_accept', offerId });
+    await settle();
+
+    expect(sendChunkSpy).not.toHaveBeenCalled();
+    expect(sendControlSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'transfer_cancel', offerId, code: 'protocol_version' }));
+    const transfer = useTransferStore.getState().transfers[`${offerId}:0`];
+    expect(transfer.status).toBe('failed');
+    expect(transfer.errorKey).toBe('protocolVersionMismatch');
+  });
+
+  it('FE-TRF-22: an offer from an older build is rejected without a prompt', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    const { protocolVersion: _omitted, ...oldOffer } = offerOf('offer-old', [meta('o1', 'old.bin', 10)]);
+
+    await control({ type: 'file_offer', offer: oldOffer });
+
+    expect(useTransferStore.getState().pendingOffer).toBeNull();
+    expect(sendControlSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'file_reject', offerId: 'offer-old', code: 'protocol_version' }));
+    expect(useTransferStore.getState().transfers.o1.errorKey).toBe('protocolVersionMismatch');
+  });
+
+  it('FE-TRF-23: a chunk at an unexpected offset ends the batch', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    useTransferStore.setState({ pendingOffer: offerOf('offer-gap', [meta('g1', 'gap.bin', 20)]) });
+    await useTransferStore.getState().acceptOffer('offer-gap');
+
+    await data(chunk(0, 0, 5));
+    await data(chunk(0, 10, 5));
+
+    expect(sendControlSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'transfer_cancel', offerId: 'offer-gap' }));
+    expect(useTransferStore.getState().transfers.g1.status).toBe('failed');
+  });
+
+  it('FE-TRF-24: a message shorter than the header ends the batch', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    useTransferStore.setState({ pendingOffer: offerOf('offer-short', [meta('h1', 'short.bin', 20)]) });
+    await useTransferStore.getState().acceptOffer('offer-short');
+
+    await data(new ArrayBuffer(4));
+
+    expect(sendControlSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'transfer_cancel', offerId: 'offer-short' }));
+    expect(useTransferStore.getState().transfers.h1.status).toBe('failed');
+  });
+
+  it('FE-TRF-25: a batch goes to one OPFS file each and is acknowledged before the export finishes', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    let releaseCopy: () => void = () => {};
+    const copyGate = new Promise<void>((resolve) => (releaseCopy = resolve));
+    const written: string[] = [];
+    const folder = {
+      getFileHandle: vi.fn(async (name: string, options?: { create?: boolean }) => {
+        if (!options?.create) throw new DOMException('Not found', 'NotFoundError');
+        return {
+          createWritable: async () => {
+            await copyGate;
+            return new WritableStream({ write: () => void written.push(name) });
+          },
+        };
+      }),
+    };
+    const files = [meta('b1', 'one.bin', 4), meta('b2', 'two.bin', 4), meta('b3', 'three.bin', 4)];
+    useTransferStore.setState({ pendingOffer: offerOf('offer-batch', files), offerStorage: { mode: 'opfs' } });
+    await useTransferStore
+      .getState()
+      .acceptOffer('offer-batch', { kind: 'folder', handle: folder as unknown as FileSystemDirectoryHandle });
+    // Accepted files wait in the queue, not for approval.
+    expect(files.map((file) => useTransferStore.getState().transfers[file.id].status)).toEqual(['queued', 'queued', 'queued']);
+
+    for (let i = 0; i < files.length; i++) {
+      await data(chunk(i, 0, 4));
+      await control({ type: 'file_complete', fileId: files[i].id, totalBytes: 4 });
+    }
+
+    expect(fakeOpfs().client.open).toHaveBeenCalledTimes(3);
+    for (const file of files) {
+      expect(sendControlSpy).toHaveBeenCalledWith({ type: 'file_ack', fileId: file.id, status: 'ok', bytesReceived: 4 });
+      expect(useTransferStore.getState().transfers[file.id].status).toBe('saving');
+    }
+
+    releaseCopy();
+    await settle();
+
+    expect(written).toEqual(['one.bin', 'two.bin', 'three.bin']);
+    for (const file of files) expect(useTransferStore.getState().transfers[file.id].status).toBe('completed');
+    expect(fakeOpfs().files.size).toBe(0);
+  });
+
+  it('FE-TRF-26: a failed copy to the destination falls back to a download', async () => {
+    vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    const handle = { createWritable: vi.fn().mockRejectedValue(new DOMException('Gone', 'NotFoundError')) };
+    useTransferStore.setState({ pendingOffer: offerOf('offer-copy', [meta('c1', 'copy.bin', 4)]), offerStorage: { mode: 'opfs' } });
+    await useTransferStore.getState().acceptOffer('offer-copy', { kind: 'file', handle: handle as unknown as FileSystemFileHandle });
+
+    await data(chunk(0, 0, 4));
+    await control({ type: 'file_complete', fileId: 'c1', totalBytes: 4 });
+    await settle();
+
+    const transfer = useTransferStore.getState().transfers.c1;
+    expect(transfer.status).toBe('completed');
+    expect(transfer.errorKey).toBe('exportFailed');
+    expect(HTMLAnchorElement.prototype.click).toHaveBeenCalled();
+    // The download still reads the file, so it stays in OPFS until the retention delay.
+    expect(fakeOpfs().files.size).toBe(1);
+  });
+
+  it('FE-TRF-27: cancelling mid-file deletes the partial OPFS data', async () => {
+    vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    useTransferStore.setState({ pendingOffer: offerOf('offer-cancel', [meta('x1', 'big.bin', 100)]), offerStorage: { mode: 'opfs' } });
+    await useTransferStore.getState().acceptOffer('offer-cancel');
+    await data(chunk(0, 0, 50));
+    expect(fakeOpfs().files.size).toBe(1);
+
+    useTransferStore.getState().cancelTransfer('x1');
+    await settle();
+
+    expect(fakeOpfs().files.size).toBe(0);
+    expect(useTransferStore.getState().transfers.x1.status).toBe('cancelled');
+  });
+
+  it('FE-TRF-28: a full disk fails the file with a disk error and tells the sender why', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    useTransferStore.setState({ pendingOffer: offerOf('offer-full', [meta('f1', 'huge.bin', 100)]), offerStorage: { mode: 'opfs' } });
+    await useTransferStore.getState().acceptOffer('offer-full');
+    // opfsClient rebuilds worker errors as an Error that keeps the DOMException name.
+    fakeOpfs().state.failWrite = Object.assign(new Error('Quota exceeded'), { name: 'QuotaExceededError' });
+
+    // The writer reports a failed write on the next chunk.
+    await data(chunk(0, 0, 40));
+    await settle();
+    await data(chunk(0, 40, 40));
+    await settle();
+
+    expect(sendControlSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'transfer_cancel', offerId: 'offer-full', code: 'disk_full' })
+    );
+    const transfer = useTransferStore.getState().transfers.f1;
+    expect(transfer.status).toBe('failed');
+    expect(transfer.errorKey).toBe('diskFull');
+    expect(fakeOpfs().files.size).toBe(0);
+  });
+
+  it('FE-TRF-30: the sender shows that the receiver ran out of space', async () => {
+    vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    vi.spyOn(webrtcService, 'sendChunk').mockReturnValue(new Promise(() => undefined));
+
+    await useTransferStore.getState().sendOffer([new File(['abc'], 'a.txt')]);
+    const offerId = Object.values(useTransferStore.getState().transfers)[0].offerId;
+    await control({ type: 'transfer_cancel', offerId, reason: 'Failed to write data', code: 'disk_full' });
+
+    const transfer = useTransferStore.getState().transfers[`${offerId}:0`];
+    expect(transfer.status).toBe('failed');
+    expect(transfer.errorKey).toBe('peerDiskFull');
+  });
+
+  it('FE-TRF-29: when the first OPFS file cannot be created the offer stays pending', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    fakeOpfs().state.failOpen = new DOMException('Denied', 'NotAllowedError');
+    useTransferStore.setState({ pendingOffer: offerOf('offer-denied', [meta('n1', 'n.bin', 4)]), offerStorage: { mode: 'opfs' } });
+
+    await expect(useTransferStore.getState().acceptOffer('offer-denied')).rejects.toThrow('Denied');
+    expect(useTransferStore.getState().pendingOffer?.offerId).toBe('offer-denied');
+    expect(sendControlSpy).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'file_accept' }));
+  });
+
+  it('FE-TRF-31: a full disk on the last writes deletes the partial file', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    useTransferStore.setState({ pendingOffer: offerOf('offer-flush', [meta('q1', 'q.bin', 8)]), offerStorage: { mode: 'opfs' } });
+    await useTransferStore.getState().acceptOffer('offer-flush');
+    fakeOpfs().state.failWrite = Object.assign(new Error('Quota exceeded'), { name: 'QuotaExceededError' });
+
+    // The write is still unconfirmed when the file completes, so complete() reports the failure.
+    await data(chunk(0, 0, 8));
+    await control({ type: 'file_complete', fileId: 'q1', totalBytes: 8 });
+    await settle();
+
+    expect(sendControlSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'transfer_cancel', offerId: 'offer-flush', code: 'disk_full' }));
+    expect(useTransferStore.getState().transfers.q1.errorKey).toBe('diskFull');
+    expect(fakeOpfs().files.size).toBe(0);
+  });
+
+  it('FE-TRF-32: an offer cancelled while its first file opens is not accepted', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    const opfs = fakeOpfs();
+    const openFile = opfs.client.open.getMockImplementation();
+    let releaseOpen: () => void = () => {};
+    opfs.client.open.mockImplementationOnce(async (key: string) => {
+      await new Promise<void>((resolve) => (releaseOpen = resolve));
+      await openFile?.(key);
+    });
+    useTransferStore.setState({ pendingOffer: offerOf('offer-race', [meta('r1', 'r.bin', 4)]), offerStorage: { mode: 'opfs' } });
+
+    const accepting = useTransferStore.getState().acceptOffer('offer-race');
+    await settle();
+    await control({ type: 'transfer_cancel', offerId: 'offer-race', reason: 'Cancelled by peer' });
+    releaseOpen();
+    await accepting;
+    await settle();
+
+    expect(sendControlSpy).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'file_accept' }));
+    expect(useTransferStore.getState().transfers.r1).toBeUndefined();
+    expect(opfs.files.size).toBe(0);
+  });
+
+  it('FE-TRF-33: an agreed chunk size with no room for a payload ends the batch', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    const sendChunkSpy = vi.spyOn(webrtcService, 'sendChunk').mockResolvedValue(undefined);
+
+    await useTransferStore.getState().sendOffer([new File(['abc'], 'a.txt')]);
+    const offerId = (sendControlSpy.mock.calls[0][0] as { offer: TransferOfferPayload }).offer.offerId;
+    await control({ type: 'file_accept', offerId, agreedChunkSize: 12, protocolVersion: TRANSFER_PROTOCOL_VERSION });
+    await settle();
+
+    expect(sendChunkSpy).not.toHaveBeenCalled();
+    expect(sendControlSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'transfer_cancel', offerId }));
+    expect(useTransferStore.getState().transfers[`${offerId}:0`].status).toBe('failed');
+    expect(useTransferStore.getState().isSending).toBe(false);
   });
 });

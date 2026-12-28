@@ -8,6 +8,8 @@ import { format, type AppTranslations } from '../../i18n/translations';
 import { cn } from '../../utils/cn';
 
 const FINISHED_STATUSES: readonly TransferStatus[] = ['completed', 'cancelled', 'failed'];
+/** Status changes read out by the live region. */
+const ANNOUNCED_STATUSES: readonly TransferStatus[] = ['saving', ...FINISHED_STATUSES];
 
 function statusLabel(status: TransferStatus, t: AppTranslations): string {
   switch (status) {
@@ -20,6 +22,10 @@ function statusLabel(status: TransferStatus, t: AppTranslations): string {
     case 'pending_approval':
     case 'idle':
       return t.transfers.statusWaitingApproval;
+    case 'queued':
+      return t.transfers.statusQueued;
+    case 'saving':
+      return t.transfers.statusSaving;
     case 'transferring':
       return '';
   }
@@ -34,13 +40,14 @@ function useFinishedAnnouncement(transfers: TransferProgress[], t: AppTranslatio
     const finished: string[] = [];
     for (const transfer of transfers) {
       const before = previous.current.get(transfer.fileId);
-      if (before !== transfer.status && FINISHED_STATUSES.includes(transfer.status)) {
-        finished.push(`${transfer.name}: ${statusLabel(transfer.status, t)}`);
+      if (before !== transfer.status && ANNOUNCED_STATUSES.includes(transfer.status)) {
+        const error = transfer.errorKey ? ` ${t.errors[transfer.errorKey]}` : '';
+        finished.push(`${transfer.name}: ${statusLabel(transfer.status, t)}.${error}`);
       }
     }
     previous.current = new Map(transfers.map((transfer) => [transfer.fileId, transfer.status]));
     if (finished.length > 0) {
-      setAnnouncement(finished.join('. '));
+      setAnnouncement(finished.join(' '));
     }
   }, [transfers, t]);
 
@@ -54,7 +61,7 @@ function TransferRow({ item }: { readonly item: TransferProgress }) {
 
   const isUpload = item.direction === 'upload';
   const isTransferring = item.status === 'transferring';
-  const isActive = isTransferring || item.status === 'pending_approval';
+  const isActive = isTransferring || item.status === 'pending_approval' || item.status === 'queued';
   const DirectionIcon = isUpload ? ArrowUp : ArrowDown;
 
   return (
@@ -91,13 +98,13 @@ function TransferRow({ item }: { readonly item: TransferProgress }) {
                 'flex items-center gap-1 text-xs font-medium',
                 item.status === 'completed' && 'text-emerald-400',
                 item.status === 'failed' && 'text-red-400',
-                item.status === 'cancelled' && 'text-slate-400',
-                item.status === 'pending_approval' && 'text-amber-400'
+                (item.status === 'cancelled' || item.status === 'queued') && 'text-slate-400',
+                (item.status === 'pending_approval' || item.status === 'saving') && 'text-amber-400'
               )}
             >
               {item.status === 'completed' ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : null}
               {item.status === 'failed' || item.status === 'cancelled' ? <XCircle aria-hidden="true" className="size-3.5" /> : null}
-              {item.status === 'pending_approval' ? (
+              {item.status === 'pending_approval' || item.status === 'saving' ? (
                 <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
               ) : null}
               {statusLabel(item.status, t)}
@@ -116,6 +123,8 @@ function TransferRow({ item }: { readonly item: TransferProgress }) {
           ) : null}
         </div>
       </div>
+
+      {item.errorKey ? <p className="text-[11px] text-red-300">{t.errors[item.errorKey]}</p> : null}
 
       <progress
         className={cn(

@@ -49,9 +49,16 @@ export interface AppTranslations {
     readonly wantsToSendPlural: string;
     readonly unknownSender: string;
     readonly totalSize: string;
-    readonly saveToDisk: string;
-    readonly saveToDiskBatch: string;
-    readonly saveInMemory: string;
+    readonly saveToChosenFile: string;
+    readonly saveToChosenFolder: string;
+    readonly saveToChosenFiles: string;
+    readonly saveAsDownload: string;
+    readonly perFileDestinations: string;
+    readonly chooseDestination: string;
+    /** `{name}` is the file name. */
+    readonly chooseDestinationFor: string;
+    /** `{required}` and `{available}` are formatted sizes. */
+    readonly diskSpaceNeeded: string;
     /** `{files}` lists the large in-memory files as "name (size)". */
     readonly memoryWarning: string;
     readonly acceptFailed: string;
@@ -78,6 +85,8 @@ export interface AppTranslations {
     readonly statusWaitingApproval: string;
     readonly statusCancelled: string;
     readonly statusFailed: string;
+    readonly statusSaving: string;
+    readonly statusQueued: string;
     /** `{done}` and `{total}` are formatted sizes. */
     readonly bytesProgress: string;
     /** `{time}` is a formatted duration. */
@@ -97,6 +106,10 @@ export interface AppTranslations {
     readonly p2pFailed: string;
     readonly connectionLost: string;
     readonly genericError: string;
+    readonly protocolVersionMismatch: string;
+    readonly exportFailed: string;
+    readonly diskFull: string;
+    readonly peerDiskFull: string;
   };
 }
 
@@ -142,10 +155,15 @@ export const translations: Record<Language, AppTranslations> = {
       wantsToSendPlural: '{name} quiere enviarte {count} archivos.',
       unknownSender: 'El otro dispositivo',
       totalSize: 'Tamaño total',
-      saveToDisk: 'Se guarda directamente en disco, en la ubicación que elijas.',
-      saveToDiskBatch: 'El primer archivo se guarda en disco, en la ubicación que elijas. El resto se descarga desde memoria al terminar.',
-      saveInMemory: 'Este navegador guarda los archivos en memoria y los descarga al terminar. Los archivos muy grandes pueden agotar la memoria de la pestaña.',
-      memoryWarning: 'Estos archivos se guardarán en memoria y pueden agotar la memoria de la pestaña, que se cerraría: {files}.',
+      diskSpaceNeeded: 'Espacio libre necesario',
+      saveToChosenFile: 'Al aceptar, elige dónde guardar el archivo.',
+      saveToChosenFolder: 'Al aceptar, elige una carpeta para los archivos.',
+      saveToChosenFiles: 'Elige dónde guardar cada archivo antes de aceptar.',
+      saveAsDownload: 'Cada archivo se descarga al terminar.',
+      perFileDestinations: 'Elegir destino de cada archivo',
+      chooseDestination: 'Elegir',
+      chooseDestinationFor: 'Elegir destino de {name}',
+      memoryWarning: 'Estos archivos son muy grandes para este navegador y la página podría cerrarse: {files}.',
       acceptFailed: 'No se pudo preparar el archivo de destino. Inténtalo de nuevo o rechaza la transferencia.',
       acceptButton: 'Aceptar',
       rejectButton: 'Rechazar',
@@ -169,6 +187,8 @@ export const translations: Record<Language, AppTranslations> = {
       statusWaitingApproval: 'Esperando aceptación',
       statusCancelled: 'Cancelado',
       statusFailed: 'Error',
+      statusSaving: 'Guardando…',
+      statusQueued: 'En cola',
       bytesProgress: '{done} de {total}',
       timeLeft: 'quedan {time}',
       cancel: 'Cancelar {name}',
@@ -185,6 +205,10 @@ export const translations: Record<Language, AppTranslations> = {
       p2pFailed: 'No se pudo establecer una conexión directa entre estas redes. Prueba con otra red, por ejemplo la misma Wi-Fi.',
       connectionLost: 'Se perdió la conexión directa con el otro dispositivo.',
       genericError: 'Algo salió mal. Recarga la página.',
+      protocolVersionMismatch: 'El otro dispositivo usa otra versión de la app. Recarga la página en los dos dispositivos.',
+      exportFailed: 'No se pudo guardar donde elegiste, así que se ha descargado.',
+      diskFull: 'No queda espacio en el disco. Libera espacio y pide que te lo vuelvan a enviar.',
+      peerDiskFull: 'El otro dispositivo se ha quedado sin espacio.',
     },
   },
   en: {
@@ -228,10 +252,15 @@ export const translations: Record<Language, AppTranslations> = {
       wantsToSendPlural: '{name} wants to send you {count} files.',
       unknownSender: 'The other device',
       totalSize: 'Total size',
-      saveToDisk: 'Saved directly to disk, at the location you choose.',
-      saveToDiskBatch: 'The first file is saved to disk, at the location you choose. The rest are downloaded from memory when they finish.',
-      saveInMemory: 'This browser keeps files in memory and downloads them when they finish. Very large files can exhaust the tab memory.',
-      memoryWarning: 'These files will be kept in memory and can exhaust the tab memory, which would close it: {files}.',
+      diskSpaceNeeded: 'Free space needed',
+      saveToChosenFile: 'When you accept, choose where to save the file.',
+      saveToChosenFolder: 'When you accept, choose a folder for the files.',
+      saveToChosenFiles: 'Choose where to save each file before accepting.',
+      saveAsDownload: 'Each file downloads when it finishes.',
+      perFileDestinations: 'Choose a destination for each file',
+      chooseDestination: 'Choose',
+      chooseDestinationFor: 'Choose a destination for {name}',
+      memoryWarning: 'These files are too large for this browser and the page may close: {files}.',
       acceptFailed: 'Could not prepare the destination file. Try again or decline the transfer.',
       acceptButton: 'Accept',
       rejectButton: 'Decline',
@@ -255,6 +284,8 @@ export const translations: Record<Language, AppTranslations> = {
       statusWaitingApproval: 'Waiting for approval',
       statusCancelled: 'Cancelled',
       statusFailed: 'Failed',
+      statusSaving: 'Saving…',
+      statusQueued: 'Queued',
       bytesProgress: '{done} of {total}',
       timeLeft: '{time} left',
       cancel: 'Cancel {name}',
@@ -271,6 +302,10 @@ export const translations: Record<Language, AppTranslations> = {
       p2pFailed: 'Could not set up a direct connection between these networks. Try another network, for example the same Wi-Fi.',
       connectionLost: 'The direct connection to the other device was lost.',
       genericError: 'Something went wrong. Reload the page.',
+      protocolVersionMismatch: 'The other device runs a different version of the app. Reload the page on both devices.',
+      exportFailed: 'Could not save where you chose, so the file was downloaded instead.',
+      diskFull: 'The disk is full. Free up space and ask for the files again.',
+      peerDiskFull: 'The other device ran out of space.',
     },
   },
 };

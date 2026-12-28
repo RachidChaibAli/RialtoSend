@@ -1,13 +1,20 @@
 import { create } from 'zustand';
-import type {
-  ControlMessage,
-  FileMetadata,
-  TransferOfferPayload,
-  TransferProgress,
-  TransferStatus,
+import {
+  TRANSFER_PROTOCOL_VERSION,
+  type ControlMessage,
+  type FileMetadata,
+  type TransferErrorKey,
+  type TransferOfferPayload,
+  type TransferProgress,
+  type TransferStatus,
+  type TransferStopCode,
 } from '../types/transfer.types';
 import { webrtcService } from '../services/webrtc.service';
-import { DirectDiskWriter, MemoryWriter, type IStorageWriter } from '../services/storageWriter';
+import { MemoryWriter, OpfsWriter, type IStorageWriter } from '../services/storageWriter';
+import { CHUNK_HEADER_BYTES, decodeChunk, encodeChunk } from '../services/chunkHeader';
+import { opfsClient } from '../services/opfsClient';
+import { copyToTarget, downloadRetentionMs, triggerDownload, type ExportTarget } from '../services/fileExport';
+import { detectStorage, requestPersistence, sweepLeftovers, type StorageMode } from '../services/storageSupport';
 import { generateUUID } from '../utils/uuid';
 import { isDebugLoggingEnabled, logger } from '../utils/logger';
 
@@ -31,18 +38,43 @@ function errorMessage(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback;
 }
 
-const ACTIVE_STATUSES: readonly TransferStatus[] = ['pending_approval', 'transferring'];
+/** The disk (or the browser's real storage limit) is full. */
+function isDiskFull(err: unknown): boolean {
+  return err instanceof Error && err.name === 'QuotaExceededError';
+}
+
+/** What the user sees when the peer stops a transfer with a code. */
+function stopCodeErrorKey(code: TransferStopCode | undefined): TransferErrorKey | undefined {
+  if (code === 'protocol_version') return 'protocolVersionMismatch';
+  if (code === 'disk_full') return 'peerDiskFull';
+  return undefined;
+}
+
+const ACTIVE_STATUSES: readonly TransferStatus[] = ['pending_approval', 'queued', 'transferring'];
+
+/** Where the receiver puts the files of an accepted offer, chosen in the offer prompt. */
+export type ReceiveDestination =
+  | { kind: 'none' }
+  | { kind: 'file'; handle: FileSystemFileHandle }
+  | { kind: 'folder'; handle: FileSystemDirectoryHandle }
+  | { kind: 'perFile'; handles: FileSystemFileHandle[] };
+
+/** How the pending offer would be stored; null while it is being checked. */
+export interface OfferStorage {
+  mode: StorageMode;
+}
 
 interface TransferStore {
   pendingOffer: TransferOfferPayload | null;
+  offerStorage: OfferStorage | null;
   transfers: Record<string, TransferProgress>;
   isSending: boolean;
 
   // Actions
   initTransferEvents: () => () => void;
   sendOffer: (files: File[], senderName?: string) => Promise<void>;
-  /** Throws if the storage writer cannot be created; the offer stays pending. */
-  acceptOffer: (offerId: string, customFileHandle?: FileSystemFileHandle | null) => Promise<void>;
+  /** Throws if the storage cannot be prepared; the offer stays pending. */
+  acceptOffer: (offerId: string, destination?: ReceiveDestination) => Promise<void>;
   rejectOffer: (offerId: string, reason?: string) => void;
   cancelTransfer: (fileId: string) => void;
   clearFinished: () => void;
@@ -68,6 +100,10 @@ interface IncomingOffer {
   offerId: string;
   files: FileMetadata[];
   index: number;
+  /** Local OPFS directory name; never derived from peer data. */
+  storageId: string;
+  mode: StorageMode;
+  destination: ReceiveDestination;
 }
 
 let incomingOffer: IncomingOffer | null = null;
@@ -108,6 +144,26 @@ async function resetReceiver(abortReason: string): Promise<void> {
   }
 }
 
+function createWriter(offer: IncomingOffer, index: number): IStorageWriter {
+  const file = offer.files[index];
+  return offer.mode === 'opfs' ? new OpfsWriter(`${offer.storageId}/${index}`) : new MemoryWriter(file);
+}
+
+function exportTargetFor(destination: ReceiveDestination, index: number): ExportTarget {
+  switch (destination.kind) {
+    case 'file':
+      return index === 0 ? { kind: 'file', handle: destination.handle } : { kind: 'download' };
+    case 'folder':
+      return { kind: 'folder', handle: destination.handle };
+    case 'perFile': {
+      const handle = destination.handles[index];
+      return handle ? { kind: 'file', handle } : { kind: 'download' };
+    }
+    case 'none':
+      return { kind: 'download' };
+  }
+}
+
 function startReceivingFile(file: FileMetadata, writer: IStorageWriter): void {
   activeWriter = writer;
   receivedBytesCurrentFile = 0;
@@ -142,9 +198,35 @@ function patchActiveOfferTransfers(set: SetState, offerId: string, patch: Partia
   });
 }
 
+/** One list row per file of an offer. */
+function offerRows(
+  offerId: string,
+  files: readonly FileMetadata[],
+  direction: TransferProgress['direction'],
+  patch: Partial<TransferProgress> = {}
+): Record<string, TransferProgress> {
+  const rows: Record<string, TransferProgress> = {};
+  for (const m of files) {
+    rows[m.id] = {
+      fileId: m.id,
+      offerId,
+      name: m.name,
+      totalBytes: m.size,
+      transferredBytes: 0,
+      percent: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: 0,
+      status: 'pending_approval',
+      direction,
+      ...patch,
+    };
+  }
+  return rows;
+}
+
 /** Marks one file failed and the rest of its offer cancelled: a failure ends the batch. */
-function failFileAndBatch(set: SetState, offerId: string, fileId: string, error: string): void {
-  patchTransfer(set, fileId, { status: 'failed', error, speedBytesPerSec: 0, etaSeconds: 0 });
+function failFileAndBatch(set: SetState, offerId: string, fileId: string, error: string, errorKey?: TransferErrorKey): void {
+  patchTransfer(set, fileId, { status: 'failed', error, errorKey, speedBytesPerSec: 0, etaSeconds: 0 });
   patchActiveOfferTransfers(set, offerId, { status: 'cancelled', error });
 }
 
@@ -158,6 +240,60 @@ function progressPatch(transferred: number, total: number, startTime: number, no
     speedBytesPerSec: avgSpeed,
     etaSeconds: avgSpeed > 0 ? Math.ceil(remaining / avgSpeed) : 0,
   };
+}
+
+// --- Export of stored files --------------------------------------------------
+
+interface ExportItem {
+  fileId: string;
+  key: string;
+  name: string;
+  size: number;
+  target: ExportTarget;
+}
+
+/** Exports run one at a time, after the file is acknowledged, while later files keep arriving. */
+let exportQueue: Promise<void> = Promise.resolve();
+
+function removeStoredFile(key: string): void {
+  opfsClient.remove(key).catch((err: unknown) => logger.error(`[Transfer] Could not delete stored file ${key}:`, err));
+}
+
+async function exportStoredFile(set: SetState, item: ExportItem): Promise<void> {
+  let file: File;
+  try {
+    file = await opfsClient.getFile(item.key);
+  } catch (err) {
+    const error = `Stored file is missing: ${errorMessage(err, 'storage error')}`;
+    logger.error(`[Transfer] ${error} ("${item.name}")`);
+    patchTransfer(set, item.fileId, { status: 'failed', error });
+    return;
+  }
+
+  let errorKey: TransferErrorKey | undefined;
+  if (item.target.kind !== 'download') {
+    try {
+      await copyToTarget(file, item.name, item.target);
+      removeStoredFile(item.key);
+      patchTransfer(set, item.fileId, { status: 'completed' });
+      return;
+    } catch (err) {
+      // The file is fully received: deliver it as a download instead of losing it.
+      logger.error(`[Transfer] Could not save "${item.name}" to the chosen destination:`, err);
+      errorKey = 'exportFailed';
+    }
+  }
+
+  const url = triggerDownload(file, item.name);
+  patchTransfer(set, item.fileId, { status: 'completed', errorKey });
+  setTimeout(() => {
+    URL.revokeObjectURL(url);
+    removeStoredFile(item.key);
+  }, downloadRetentionMs(item.size));
+}
+
+function enqueueExport(set: SetState, item: ExportItem): void {
+  exportQueue = exportQueue.then(() => exportStoredFile(set, item));
 }
 
 // --- Receiver flow ----------------------------------------------------------
@@ -199,31 +335,49 @@ async function checkAndFinalizeReceiverFile(set: SetState): Promise<void> {
   } catch (err) {
     const error = `Failed to save file: ${errorMessage(err, 'storage error')}`;
     logger.error(`[Transfer] ${error} ("${file.name}")`);
-    webrtcService.sendControl({ type: 'file_ack', fileId: file.id, status: 'error', error });
-    failFileAndBatch(set, offer.offerId, file.id, error);
+    if (isDiskFull(err)) {
+      webrtcService.sendControl({ type: 'transfer_cancel', offerId: offer.offerId, reason: error, code: 'disk_full' });
+    } else {
+      webrtcService.sendControl({ type: 'file_ack', fileId: file.id, status: 'error', error });
+    }
+    failFileAndBatch(set, offer.offerId, file.id, error, isDiskFull(err) ? 'diskFull' : undefined);
+    // The writer is no longer active, so resetReceiver does not delete its data.
+    if (writer) {
+      await writer.abort().catch((cleanupErr: unknown) => logger.warn('[Transfer] Could not delete the failed file:', cleanupErr));
+    }
     await resetReceiver('Storage error');
     return;
   }
 
+  // Acknowledge once the bytes are stored: exporting can take longer than the sender's ack timeout.
   webrtcService.sendControl({
     type: 'file_ack',
     fileId: file.id,
     status: 'ok',
     bytesReceived: receivedBytesCurrentFile,
   });
+  const stored = writer instanceof OpfsWriter;
   patchTransfer(set, file.id, {
-    status: 'completed',
+    status: stored ? 'saving' : 'completed',
     transferredBytes: expectedBytes,
     percent: 100,
     speedBytesPerSec: 0,
     etaSeconds: 0,
   });
+  if (stored) {
+    enqueueExport(set, {
+      fileId: file.id,
+      key: writer.key,
+      name: file.name,
+      size: expectedBytes,
+      target: exportTargetFor(offer.destination, offer.index),
+    });
+  }
 
-  // Next file of the batch: only the first file can stream to disk (storage-writer spec).
   offer.index++;
   const next = currentReceivingFile();
   if (next) {
-    startReceivingFile(next, new MemoryWriter(next));
+    startReceivingFile(next, createWriter(offer, offer.index));
   } else {
     incomingOffer = null;
     receivedBytesCurrentFile = 0;
@@ -236,10 +390,23 @@ async function handleIncomingChunk(set: SetState, chunk: ArrayBuffer): Promise<v
   const writer = activeWriter;
   if (!file || !offer || !writer) return;
 
+  const decoded = decodeChunk(chunk);
+  if (!decoded || decoded.fileIndex !== offer.index || decoded.offset !== receivedBytesCurrentFile) {
+    const error = decoded
+      ? `Unexpected chunk: file ${decoded.fileIndex} at byte ${decoded.offset}, expected file ${offer.index} at byte ${receivedBytesCurrentFile}`
+      : `Malformed chunk of ${chunk.byteLength} bytes`;
+    logger.error(`[Transfer] ${error} ("${file.name}")`);
+    webrtcService.sendControl({ type: 'transfer_cancel', offerId: offer.offerId, reason: error });
+    failFileAndBatch(set, offer.offerId, file.id, error);
+    await resetReceiver('Protocol error');
+    return;
+  }
+
   // Count on arrival, not after the write: a slow disk must not delay the count
   // past the trailing-data timeout. complete() still waits for the queued data.
-  const isFirstChunk = receivedBytesCurrentFile === 0;
-  receivedBytesCurrentFile += chunk.byteLength;
+  const offset = receivedBytesCurrentFile;
+  const isFirstChunk = offset === 0;
+  receivedBytesCurrentFile += decoded.payload.byteLength;
 
   const now = performance.now();
   if (isFirstChunk || now - lastUiUpdateTime >= UI_UPDATE_INTERVAL_MS || receivedBytesCurrentFile >= file.size) {
@@ -262,13 +429,19 @@ async function handleIncomingChunk(set: SetState, chunk: ArrayBuffer): Promise<v
   }
 
   try {
-    await writer.writeChunk(chunk);
+    await writer.writeChunk(offset, decoded.payload);
   } catch (err) {
     const error = `Failed to write data: ${errorMessage(err, 'storage error')}`;
     logger.error(`[Transfer] ${error} ("${file.name}")`);
     // Tell the sender to stop; it has no other way to learn about the failure.
-    webrtcService.sendControl({ type: 'transfer_cancel', offerId: offer.offerId, reason: error });
-    failFileAndBatch(set, offer.offerId, file.id, error);
+    const diskFull = isDiskFull(err);
+    webrtcService.sendControl({
+      type: 'transfer_cancel',
+      offerId: offer.offerId,
+      reason: error,
+      ...(diskFull ? { code: 'disk_full' as const } : {}),
+    });
+    failFileAndBatch(set, offer.offerId, file.id, error, diskFull ? 'diskFull' : undefined);
     await resetReceiver('Storage error');
     return;
   }
@@ -303,7 +476,16 @@ function waitForAck(fileId: string): Promise<{ ok: true } | { ok: false; error: 
 }
 
 /** Sends one file. Returns false when the batch must stop. */
-async function sendFile(set: SetState, offer: OutgoingOffer, file: File, meta: FileMetadata, chunkSize: number): Promise<boolean> {
+async function sendFile(
+  set: SetState,
+  offer: OutgoingOffer,
+  index: number,
+  chunkSize: number
+): Promise<boolean> {
+  const file = offer.files[index];
+  const meta = offer.metadata[index];
+  // Each message carries the header, so the payload is smaller than the agreed chunk size.
+  const payloadSize = chunkSize - CHUNK_HEADER_BYTES;
   const isActive = () => outgoingOffer === offer;
   patchTransfer(set, meta.id, { status: 'transferring' });
 
@@ -312,17 +494,17 @@ async function sendFile(set: SetState, offer: OutgoingOffer, file: File, meta: F
   let lastUiUpdate = startTime;
 
   // Read one chunk ahead so disk reads overlap with sending.
-  let nextRead: Promise<ArrayBuffer> | null = file.size > 0 ? readBlobAsArrayBuffer(file.slice(0, chunkSize)) : null;
+  let nextRead: Promise<ArrayBuffer> | null = file.size > 0 ? readBlobAsArrayBuffer(file.slice(0, payloadSize)) : null;
 
   while (nextRead) {
     const buffer = await nextRead;
     if (!isActive()) return false;
 
     const nextStart = transferred + buffer.byteLength;
-    nextRead = nextStart < file.size ? readBlobAsArrayBuffer(file.slice(nextStart, nextStart + chunkSize)) : null;
+    nextRead = nextStart < file.size ? readBlobAsArrayBuffer(file.slice(nextStart, nextStart + payloadSize)) : null;
 
     try {
-      await webrtcService.sendChunk(buffer);
+      await webrtcService.sendChunk(encodeChunk(index, transferred, buffer));
     } catch (err) {
       if (!isActive()) return false;
       failFileAndBatch(set, offer.offerId, meta.id, errorMessage(err, 'Send error'));
@@ -372,9 +554,22 @@ async function sendFile(set: SetState, offer: OutgoingOffer, file: File, meta: F
 
 async function startSendingFiles(set: SetState, offer: OutgoingOffer, agreedChunkSize?: number): Promise<void> {
   const chunkSize = Math.min(agreedChunkSize || webrtcService.getMaxChunkSize(), webrtcService.getMaxChunkSize());
+  if (chunkSize <= CHUNK_HEADER_BYTES) {
+    // No room for a payload: the send loop would never advance.
+    const error = `Agreed chunk size ${chunkSize} is too small`;
+    logger.error(`[Transfer] ${error}`);
+    webrtcService.sendControl({ type: 'transfer_cancel', offerId: offer.offerId, reason: error });
+    if (offer.metadata[0]) failFileAndBatch(set, offer.offerId, offer.metadata[0].id, error);
+    if (outgoingOffer === offer) {
+      outgoingOffer = null;
+      set(() => ({ isSending: false }));
+    }
+    return;
+  }
+  patchActiveOfferTransfers(set, offer.offerId, { status: 'queued' });
   try {
     for (let i = 0; i < offer.files.length; i++) {
-      const ok = await sendFile(set, offer, offer.files[i], offer.metadata[i], chunkSize);
+      const ok = await sendFile(set, offer, i, chunkSize);
       if (!ok) return;
     }
   } finally {
@@ -387,11 +582,16 @@ async function startSendingFiles(set: SetState, offer: OutgoingOffer, agreedChun
 
 // --- Store ------------------------------------------------------------------
 
+/** Deletes leftovers of closed tabs once per page load. */
+let leftoversSwept = false;
+
+const VERSION_MISMATCH_REASON = 'Transfer protocol version mismatch';
+
 export const useTransferStore = create<TransferStore>((set, get) => {
   /** Local side of a cancellation, whichever side started it. */
-  const cancelOfferLocally = async (offerId: string, reason: string) => {
+  const cancelOfferLocally = async (offerId: string, reason: string, errorKey?: TransferErrorKey) => {
     if (get().pendingOffer?.offerId === offerId) {
-      set({ pendingOffer: null });
+      set({ pendingOffer: null, offerStorage: null });
     }
     if (outgoingOffer?.offerId === offerId) {
       outgoingOffer = null;
@@ -400,29 +600,78 @@ export const useTransferStore = create<TransferStore>((set, get) => {
     if (incomingOffer?.offerId === offerId) {
       await resetReceiver(reason);
     }
-    patchActiveOfferTransfers(set, offerId, { status: 'cancelled', error: reason, speedBytesPerSec: 0, etaSeconds: 0 });
+    patchActiveOfferTransfers(set, offerId, {
+      status: errorKey ? 'failed' : 'cancelled',
+      error: reason,
+      errorKey,
+      speedBytesPerSec: 0,
+      etaSeconds: 0,
+    });
+  };
+
+  /** Decides where the pending offer would be stored, for the prompt. */
+  const evaluateOfferStorage = async (offer: TransferOfferPayload): Promise<OfferStorage> => {
+    const storage = { mode: await detectStorage() };
+    if (get().pendingOffer?.offerId === offer.offerId) {
+      set({ offerStorage: storage });
+    }
+    return storage;
+  };
+
+  /** Rejects an offer from a build with another protocol version, and shows why. */
+  const rejectIncompatibleOffer = (offer: TransferOfferPayload) => {
+    logger.warn(`[Transfer] Offer ${offer.offerId} uses protocol version ${offer.protocolVersion ?? 1}, expected ${TRANSFER_PROTOCOL_VERSION}`);
+    webrtcService.sendControl({ type: 'file_reject', offerId: offer.offerId, reason: VERSION_MISMATCH_REASON, code: 'protocol_version' });
+    const rows = offerRows(offer.offerId, offer.files, 'download', {
+      status: 'failed',
+      error: VERSION_MISMATCH_REASON,
+      errorKey: 'protocolVersionMismatch',
+    });
+    set((state) => ({ transfers: { ...state.transfers, ...rows } }));
   };
 
   const handleControlMessage = async (msg: ControlMessage) => {
     switch (msg.type) {
       case 'file_offer':
         logger.debug('[Transfer] Offer received:', msg.offer.offerId, msg.offer.files.length, 'files');
-        set({ pendingOffer: msg.offer });
+        if (msg.offer.protocolVersion !== TRANSFER_PROTOCOL_VERSION) {
+          rejectIncompatibleOffer(msg.offer);
+          break;
+        }
+        set({ pendingOffer: msg.offer, offerStorage: null });
+        void evaluateOfferStorage(msg.offer);
         break;
 
       case 'file_accept':
-        if (outgoingOffer?.offerId === msg.offerId) {
-          void startSendingFiles(set, outgoingOffer, msg.agreedChunkSize);
+        if (outgoingOffer?.offerId !== msg.offerId) break;
+        if (msg.protocolVersion !== TRANSFER_PROTOCOL_VERSION) {
+          // An older receiver would write the chunk headers into the file: send nothing.
+          logger.warn(`[Transfer] Receiver uses protocol version ${msg.protocolVersion ?? 1}, expected ${TRANSFER_PROTOCOL_VERSION}`);
+          webrtcService.sendControl({
+            type: 'transfer_cancel',
+            offerId: msg.offerId,
+            reason: VERSION_MISMATCH_REASON,
+            code: 'protocol_version',
+          });
+          await cancelOfferLocally(msg.offerId, VERSION_MISMATCH_REASON, 'protocolVersionMismatch');
+          break;
         }
+        void startSendingFiles(set, outgoingOffer, msg.agreedChunkSize);
         break;
 
-      case 'file_reject':
+      case 'file_reject': {
         if (outgoingOffer?.offerId === msg.offerId) {
           outgoingOffer = null;
           set({ isSending: false });
         }
-        patchActiveOfferTransfers(set, msg.offerId, { status: 'cancelled', error: msg.reason || 'Rejected by peer' });
+        const isVersionMismatch = msg.code === 'protocol_version';
+        patchActiveOfferTransfers(set, msg.offerId, {
+          status: isVersionMismatch ? 'failed' : 'cancelled',
+          error: msg.reason || 'Rejected by peer',
+          errorKey: isVersionMismatch ? 'protocolVersionMismatch' : undefined,
+        });
         break;
+      }
 
       case 'file_complete': {
         const file = currentReceivingFile();
@@ -438,17 +687,22 @@ export const useTransferStore = create<TransferStore>((set, get) => {
 
       case 'transfer_cancel':
         logger.info('[Transfer] Peer cancelled offer', msg.offerId, msg.reason);
-        await cancelOfferLocally(msg.offerId, msg.reason || 'Cancelled by peer');
+        await cancelOfferLocally(msg.offerId, msg.reason || 'Cancelled by peer', stopCodeErrorKey(msg.code));
         break;
     }
   };
 
   return {
     pendingOffer: null,
+    offerStorage: null,
     transfers: {},
     isSending: false,
 
     initTransferEvents: () => {
+      if (!leftoversSwept) {
+        leftoversSwept = true;
+        void sweepLeftovers();
+      }
       // Listeners return their promise so callers (and tests) can await processing.
       const unsubControl = webrtcService.onControlMessage((msg) => handleControlMessage(msg));
       const unsubBinary = webrtcService.onBinaryChunk((chunk) => handleIncomingChunk(set, chunk));
@@ -473,21 +727,7 @@ export const useTransferStore = create<TransferStore>((set, get) => {
         chunkSize,
       }));
 
-      const initialTransfers: Record<string, TransferProgress> = {};
-      for (const m of metadata) {
-        initialTransfers[m.id] = {
-          fileId: m.id,
-          offerId,
-          name: m.name,
-          totalBytes: m.size,
-          transferredBytes: 0,
-          percent: 0,
-          speedBytesPerSec: 0,
-          etaSeconds: 0,
-          status: 'pending_approval',
-          direction: 'upload',
-        };
-      }
+      const initialTransfers = offerRows(offerId, metadata, 'upload');
 
       const sent = webrtcService.sendControl({
         type: 'file_offer',
@@ -497,6 +737,7 @@ export const useTransferStore = create<TransferStore>((set, get) => {
           files: metadata,
           totalBytes: files.reduce((acc, f) => acc + f.size, 0),
           supportedMaxChunkSize: chunkSize,
+          protocolVersion: TRANSFER_PROTOCOL_VERSION,
         },
       });
 
@@ -512,51 +753,57 @@ export const useTransferStore = create<TransferStore>((set, get) => {
       set((state) => ({ isSending: true, transfers: { ...state.transfers, ...initialTransfers } }));
     },
 
-    acceptOffer: async (offerId: string, customFileHandle?: FileSystemFileHandle | null) => {
+    acceptOffer: async (offerId: string, destination: ReceiveDestination = { kind: 'none' }) => {
       const { pendingOffer } = get();
       if (!pendingOffer || pendingOffer.offerId !== offerId) return;
 
-      const firstFile = pendingOffer.files[0];
-      // Create the writer first: if it fails the offer stays pending and the caller shows the error.
-      const writer: IStorageWriter | null = firstFile
-        ? customFileHandle
-          ? await DirectDiskWriter.createFromHandle(customFileHandle)
-          : new MemoryWriter(firstFile)
-        : null;
+      const storage = get().offerStorage ?? (await evaluateOfferStorage(pendingOffer));
+
+      const offer: IncomingOffer = {
+        offerId,
+        files: pendingOffer.files,
+        index: 0,
+        storageId: generateUUID(),
+        mode: storage.mode,
+        destination,
+      };
+      // Open the first file before accepting: if that fails the offer stays pending and the caller shows the error.
+      const writer = offer.files.length > 0 ? createWriter(offer, 0) : null;
+      if (writer instanceof OpfsWriter) {
+        try {
+          await writer.ready;
+        } catch (err) {
+          writer.abort().catch((cleanupErr: unknown) => logger.warn('[Transfer] Could not delete the unopened file:', cleanupErr));
+          throw err;
+        }
+      }
+      // The offer may have been cancelled or replaced while the first file was opening.
+      if (get().pendingOffer?.offerId !== offerId) {
+        writer?.abort().catch((cleanupErr: unknown) => logger.warn('[Transfer] Could not delete the unused file:', cleanupErr));
+        return;
+      }
+      if (writer instanceof OpfsWriter) void requestPersistence();
 
       await resetReceiver('Replaced by a new offer');
-      incomingOffer = { offerId, files: pendingOffer.files, index: 0 };
-      if (firstFile && writer) {
-        startReceivingFile(firstFile, writer);
+      incomingOffer = offer;
+      if (writer) {
+        startReceivingFile(offer.files[0], writer);
       }
 
-      const initialTransfers: Record<string, TransferProgress> = {};
-      for (const m of pendingOffer.files) {
-        initialTransfers[m.id] = {
-          fileId: m.id,
-          offerId,
-          name: m.name,
-          totalBytes: m.size,
-          transferredBytes: 0,
-          percent: 0,
-          speedBytesPerSec: 0,
-          etaSeconds: 0,
-          status: 'pending_approval',
-          direction: 'download',
-        };
-      }
-      set((state) => ({ pendingOffer: null, transfers: { ...state.transfers, ...initialTransfers } }));
+      const initialTransfers = offerRows(offerId, offer.files, 'download', { status: 'queued' });
+      set((state) => ({ pendingOffer: null, offerStorage: null, transfers: { ...state.transfers, ...initialTransfers } }));
 
       const localMax = webrtcService.getMaxChunkSize();
       webrtcService.sendControl({
         type: 'file_accept',
         offerId,
         agreedChunkSize: Math.min(localMax, pendingOffer.supportedMaxChunkSize || localMax),
+        protocolVersion: TRANSFER_PROTOCOL_VERSION,
       });
     },
 
     rejectOffer: (offerId: string, reason = 'Declined by peer') => {
-      set({ pendingOffer: null });
+      set({ pendingOffer: null, offerStorage: null });
       webrtcService.sendControl({ type: 'file_reject', offerId, reason });
     },
 
@@ -571,7 +818,8 @@ export const useTransferStore = create<TransferStore>((set, get) => {
       set((state) => {
         const active: Record<string, TransferProgress> = {};
         for (const [id, transfer] of Object.entries(state.transfers)) {
-          if (ACTIVE_STATUSES.includes(transfer.status)) {
+          // A saving file is still being written to its destination.
+          if (ACTIVE_STATUSES.includes(transfer.status) || transfer.status === 'saving') {
             active[id] = transfer;
           }
         }
@@ -584,7 +832,7 @@ export const useTransferStore = create<TransferStore>((set, get) => {
       void resetReceiver('Session terminated');
 
       if (clearAll) {
-        set({ pendingOffer: null, transfers: {}, isSending: false });
+        set({ pendingOffer: null, offerStorage: null, transfers: {}, isSending: false });
         return;
       }
       set((state) => {
@@ -594,7 +842,7 @@ export const useTransferStore = create<TransferStore>((set, get) => {
             updated[id] = { ...transfer, status: 'failed', error: 'Connection lost', speedBytesPerSec: 0, etaSeconds: 0 };
           }
         }
-        return { pendingOffer: null, transfers: updated, isSending: false };
+        return { pendingOffer: null, offerStorage: null, transfers: updated, isSending: false };
       });
     },
   };

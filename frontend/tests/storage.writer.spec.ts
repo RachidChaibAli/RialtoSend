@@ -1,140 +1,143 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { DirectDiskWriter, MemoryWriter } from '../src/services/storageWriter';
-import { MockFileSystemFileHandle } from './mocks/storage.mock';
 import type { FileMetadata } from '../src/types/transfer.types';
+import { createFakeOpfs } from './mocks/opfs.mock';
 
-describe('Storage Writers (FE-DSK & FE-MEM)', () => {
+const opfs = vi.hoisted(() => ({ fake: null as ReturnType<typeof createFakeOpfs> | null }));
+vi.mock('../src/services/opfsClient', async () => {
+  const { createFakeOpfs: create } = await import('./mocks/opfs.mock');
+  opfs.fake = create();
+  return { opfsClient: opfs.fake.client };
+});
+
+const { MemoryWriter, OpfsWriter, OPFS_IN_FLIGHT_HIGH_WATER_MARK } = await import('../src/services/storageWriter');
+
+function fake() {
+  if (!opfs.fake) throw new Error('OPFS fake not initialized');
+  return opfs.fake;
+}
+
+describe('Storage Writers (FE-OPFS & FE-MEM)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    fake().reset();
   });
 
-  describe('DirectDiskWriter', () => {
-    it('FE-DSK-01: Writes chunks sequentially and in order to disk stream', async () => {
-      const handle = new MockFileSystemFileHandle('test.dat');
-      const writer = await DirectDiskWriter.createFromHandle(handle as any);
+  describe('OpfsWriter', () => {
+    it('FE-OPFS-01: writes each chunk at its offset and closes the file on complete', async () => {
+      const writer = new OpfsWriter('store-1/0');
+      await writer.ready;
 
-      const chunkCount = 50;
-      for (let i = 0; i < chunkCount; i++) {
-        const chunk = new Uint8Array([i]).buffer;
-        await writer.writeChunk(chunk);
-      }
-
+      await writer.writeChunk(0, new Uint8Array([1, 2]));
+      await writer.writeChunk(2, new Uint8Array([3, 4]));
       await writer.complete();
 
-      expect(handle.mockStream.isClosed).toBe(true);
-      expect(handle.mockStream.writtenChunks.length).toBe(chunkCount);
-
-      // Verify strict sequential ordering
-      for (let i = 0; i < chunkCount; i++) {
-        const arr = new Uint8Array(handle.mockStream.writtenChunks[i]);
-        expect(arr[0]).toBe(i);
-      }
+      const stored = fake().files.get('store-1/0');
+      expect(stored?.open).toBe(false);
+      expect([...(stored?.bytes ?? [])]).toEqual([1, 2, 3, 4]);
     });
 
-    it('FE-DSK-02: Queue exceeding 8 MB triggers backpressure pause until flushed', async () => {
-      const handle = new MockFileSystemFileHandle('large.dat');
-      const writer = await DirectDiskWriter.createFromHandle(handle as any);
+    it('FE-OPFS-02: waits while more than 8 MB of writes are unconfirmed', async () => {
+      let releaseDisk: () => void = () => {};
+      fake().state.gate = new Promise<void>((resolve) => (releaseDisk = resolve));
+      const writer = new OpfsWriter('store-2/0');
+      const chunk = () => new Uint8Array(3 * 1024 * 1024);
 
-      // Chunk size = 3 MB
-      const largeChunk = new ArrayBuffer(3 * 1024 * 1024);
+      await writer.writeChunk(0, chunk());
+      await writer.writeChunk(3 * 1024 * 1024, chunk());
+      // 9 MB unconfirmed: above the mark, so this write waits for the disk.
+      let thirdDone = false;
+      const third = writer.writeChunk(6 * 1024 * 1024, chunk()).then(() => (thirdDone = true));
+      await new Promise((r) => setTimeout(r, 10));
+      expect(OPFS_IN_FLIGHT_HIGH_WATER_MARK).toBe(8 * 1024 * 1024);
+      expect(thirdDone).toBe(false);
 
-      // Write 2 chunks = 6 MB (below 8 MB)
-      await writer.writeChunk(largeChunk);
-      await writer.writeChunk(largeChunk);
-
-      // Write 3rd chunk = 9 MB total (exceeds 8 MB backpressure threshold)
-      await writer.writeChunk(largeChunk);
-
+      releaseDisk();
+      await third;
       await writer.complete();
-      expect(handle.mockStream.writtenChunks.length).toBe(3);
+      expect(fake().files.get('store-2/0')?.bytes.byteLength).toBe(9 * 1024 * 1024);
     });
 
-    it('FE-DSK-03: Simulated disk write failure halts writer and rejects complete()', async () => {
-      const handle = new MockFileSystemFileHandle('faulty.dat');
-      handle.mockStream.shouldFailWrite = true;
+    it('FE-OPFS-03: complete waits for pending writes before closing', async () => {
+      let releaseDisk: () => void = () => {};
+      fake().state.gate = new Promise<void>((resolve) => (releaseDisk = resolve));
+      const writer = new OpfsWriter('store-3/0');
+      await writer.writeChunk(0, new Uint8Array(10));
 
-      const writer = await DirectDiskWriter.createFromHandle(handle as any);
-      const chunk = new ArrayBuffer(1024);
+      const completing = writer.complete();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(fake().client.close).not.toHaveBeenCalled();
 
-      await writer.writeChunk(chunk);
-
-      await expect(writer.complete()).rejects.toThrow('Simulated disk error');
+      releaseDisk();
+      await completing;
+      expect(fake().client.close).toHaveBeenCalledWith('store-3/0');
     });
 
-    it('Aborting DirectDiskWriter clears queue and aborts stream', async () => {
-      const handle = new MockFileSystemFileHandle('aborted.dat');
-      const writer = await DirectDiskWriter.createFromHandle(handle as any);
+    it('FE-OPFS-04: a write error reaches complete() and releases waiting writes', async () => {
+      let releaseDisk: () => void = () => {};
+      fake().state.gate = new Promise<void>((resolve) => (releaseDisk = resolve));
+      fake().state.failWrite = new Error('QuotaExceededError: disk full');
+      const writer = new OpfsWriter('store-4/0');
 
-      await writer.abort('User cancelled');
-      expect(handle.mockStream.isAborted).toBe(true);
-      expect(handle.mockStream.abortReason).toBe('User cancelled');
+      const big = new Uint8Array(9 * 1024 * 1024);
+      const waiting = writer.writeChunk(0, big);
+      releaseDisk();
+
+      await expect(waiting).rejects.toThrow('disk full');
+      await expect(writer.complete()).rejects.toThrow('disk full');
+      expect(fake().client.close).not.toHaveBeenCalled();
     });
 
-    it('FE-DSK-04: requestFileHandle propagates native AbortError when user cancels file picker', async () => {
-      vi.spyOn(DirectDiskWriter, 'isSupported').mockReturnValue(true);
-      const abortError = new DOMException('The user aborted a request.', 'AbortError');
-      (window as any).showSaveFilePicker = vi.fn().mockRejectedValue(abortError);
+    it('FE-OPFS-05: abort deletes the partial file', async () => {
+      const writer = new OpfsWriter('store-5/0');
+      await writer.writeChunk(0, new Uint8Array(5));
 
-      await expect(DirectDiskWriter.requestFileHandle('test.bin')).rejects.toThrow('The user aborted a request.');
+      await writer.abort();
+      expect(fake().files.has('store-5/0')).toBe(false);
+    });
+
+    it('FE-OPFS-06: a file that cannot be created rejects ready', async () => {
+      fake().state.failOpen = new DOMException('Denied', 'NotAllowedError');
+      const writer = new OpfsWriter('store-6/0');
+      await expect(writer.ready).rejects.toThrow('Denied');
     });
   });
 
   describe('MemoryWriter', () => {
+    const meta = (size: number): FileMetadata => ({
+      id: 'file-1',
+      name: 'sample.txt',
+      size,
+      type: 'text/plain',
+      lastModified: Date.now(),
+      totalChunks: 2,
+      chunkSize: 5,
+    });
+
     it('FE-MEM-01: Accumulates chunks in RAM, creates Blob, and triggers browser download', async () => {
-      const mockMeta: FileMetadata = {
-        id: 'file-1',
-        name: 'sample.txt',
-        size: 10,
-        type: 'text/plain',
-        lastModified: Date.now(),
-        totalChunks: 2,
-        chunkSize: 5,
-      };
+      const writer = new MemoryWriter(meta(10));
+      await writer.writeChunk(0, new TextEncoder().encode('Hello'));
+      await writer.writeChunk(5, new TextEncoder().encode('World'));
 
-      const writer = new MemoryWriter(mockMeta);
-
-      const chunk1 = new TextEncoder().encode('Hello').buffer;
-      const chunk2 = new TextEncoder().encode('World').buffer;
-
-      await writer.writeChunk(chunk1);
-      await writer.writeChunk(chunk2);
-
-      // Mock DOM methods for click triggering
       const clickSpy = vi.fn();
-      vi.spyOn(document, 'createElement').mockReturnValue({
-        set href(_val: string) {},
-        set download(_val: string) {},
-        click: clickSpy,
-      } as any);
-
-      vi.spyOn(document.body, 'appendChild').mockImplementation(() => null as any);
-      vi.spyOn(document.body, 'removeChild').mockImplementation(() => null as any);
+      const anchor = document.createElement('a');
+      vi.spyOn(anchor, 'click').mockImplementation(clickSpy);
+      vi.spyOn(document, 'createElement').mockReturnValue(anchor);
       URL.createObjectURL = vi.fn().mockReturnValue('blob:mock-url');
       URL.revokeObjectURL = vi.fn();
 
       await writer.complete();
 
       expect(clickSpy).toHaveBeenCalled();
+      expect(anchor.download).toBe('sample.txt');
     });
 
     it('FE-MEM-02: abort() frees chunk buffer immediately', async () => {
-      const mockMeta: FileMetadata = {
-        id: 'file-2',
-        name: 'test.bin',
-        size: 1024,
-        type: 'application/octet-stream',
-        lastModified: Date.now(),
-        totalChunks: 1,
-        chunkSize: 1024,
-      };
-
-      const writer = new MemoryWriter(mockMeta);
-      await writer.writeChunk(new ArrayBuffer(1024));
+      const writer = new MemoryWriter(meta(1024));
+      await writer.writeChunk(0, new Uint8Array(1024));
 
       await writer.abort();
 
-      // Completing after abort should trigger an empty 0-byte download
-      expect((writer as any).chunks.length).toBe(0);
+      expect((writer as unknown as { chunks: Uint8Array[] }).chunks.length).toBe(0);
     });
   });
 });

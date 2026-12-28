@@ -1,10 +1,23 @@
 export type TransferStatus =
   | 'idle'
   | 'pending_approval'
+  /** Accepted, waiting for the files before it in the batch. */
+  | 'queued'
   | 'transferring'
+  /** Receiver only: every byte is stored and the file is being copied to its destination. */
+  | 'saving'
   | 'completed'
   | 'failed'
   | 'cancelled';
+
+/** Version of the data channel transfer protocol (1 had no chunk header). */
+export const TRANSFER_PROTOCOL_VERSION = 2;
+
+/** Machine-readable reason carried by `file_reject` and `transfer_cancel`. */
+export type TransferStopCode = 'protocol_version' | 'disk_full';
+
+/** Transfer errors shown to the user; each is a key of `translations.errors`. */
+export type TransferErrorKey = 'protocolVersionMismatch' | 'exportFailed' | 'diskFull' | 'peerDiskFull';
 
 export interface FileMetadata {
   id: string;
@@ -22,6 +35,8 @@ export interface TransferOfferPayload {
   files: FileMetadata[];
   totalBytes: number;
   supportedMaxChunkSize?: number;
+  /** Missing in offers from builds before the chunk header. */
+  protocolVersion?: number;
 }
 
 // DataChannel Control Messages
@@ -42,12 +57,15 @@ export interface FileAcceptControlMessage {
   type: 'file_accept';
   offerId: string;
   agreedChunkSize?: number;
+  /** Missing in accepts from builds before the chunk header. */
+  protocolVersion?: number;
 }
 
 export interface FileRejectControlMessage {
   type: 'file_reject';
   offerId: string;
   reason?: string;
+  code?: TransferStopCode;
 }
 
 export interface FileCompleteControlMessage {
@@ -68,6 +86,7 @@ export interface TransferCancelControlMessage {
   type: 'transfer_cancel';
   offerId: string;
   reason?: string;
+  code?: TransferStopCode;
 }
 
 export type ControlMessage =
@@ -90,4 +109,6 @@ export interface TransferProgress {
   status: TransferStatus;
   direction: 'upload' | 'download';
   error?: string;
+  /** Set when the error must be shown to the user, translated at render time. */
+  errorKey?: TransferErrorKey;
 }
