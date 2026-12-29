@@ -9,7 +9,7 @@ import { buildAliasLink } from '../../utils/aliasLink';
 /** Key into the `identity` translations. */
 type Feedback = 'copied' | 'copyFailed' | 'linkCopied' | 'shareFailed';
 
-const FEEDBACK_MS = 2000;
+const FEEDBACK_MS = 1500;
 
 export function PeerIdentityCard() {
   const displayName = useConnectionStore((s) => s.displayName);
@@ -47,7 +47,8 @@ export function PeerIdentityCard() {
     showFeedback(null);
     const url = buildAliasLink(window.location.origin, displayName);
     try {
-      if (typeof navigator.share === 'function') {
+      // Share menu only on phones and tablets; on a computer the link is just copied.
+      if (typeof navigator.share === 'function' && window.matchMedia('(pointer: coarse)').matches) {
         await navigator.share({ url });
       } else {
         await navigator.clipboard.writeText(url);
@@ -126,7 +127,11 @@ export function PeerIdentityCard() {
             {/* Live region outside the buttons: a button's children are not reliably announced */}
             <span
               role="status"
-              className={cn('text-xs', feedback === 'copyFailed' || feedback === 'shareFailed' ? 'text-red-400' : 'text-emerald-400')}
+              className={cn(
+                'absolute top-full right-0 z-10 mt-2 text-xs whitespace-nowrap',
+                feedback ? 'rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5' : null,
+                feedback === 'copyFailed' || feedback === 'shareFailed' ? 'text-red-400' : 'text-emerald-400'
+              )}
             >
               {feedback ? t.identity[feedback] : ''}
             </span>
