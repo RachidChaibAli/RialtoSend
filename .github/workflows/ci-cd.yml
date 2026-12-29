@@ -20,12 +20,13 @@ jobs:
   backend:
     name: Backend · lint and tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: backend
     steps:
       - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: backend/uv.lock
@@ -36,6 +37,7 @@ jobs:
   frontend:
     name: Frontend · types, tests and build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: frontend
@@ -77,6 +79,7 @@ jobs:
   invariants:
     name: Direct P2P only (no TURN)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - name: Fail on any TURN server URL
@@ -92,6 +95,7 @@ jobs:
     needs: [backend, frontend, invariants]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # The AWS role only trusts jobs that run in the production environment
     environment: production
     permissions:
@@ -132,6 +136,8 @@ jobs:
     name: Deploy to EC2
     needs: images
     runs-on: ubuntu-latest
+    # Above the 15 min SSM execution timeout, so a slow pull still reports its own error.
+    timeout-minutes: 30
     environment:
       name: production
       url: https://${{ vars.SITE_ADDRESS }}

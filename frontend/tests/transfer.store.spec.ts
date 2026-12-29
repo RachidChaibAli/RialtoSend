@@ -537,7 +537,8 @@ describe('TransferStore protocol and private storage (FE-TRF-OPFS)', () => {
     expect(offer.protocolVersion).toBe(TRANSFER_PROTOCOL_VERSION);
 
     await control({ type: 'file_accept', offerId: offer.offerId, agreedChunkSize: 1024, protocolVersion: TRANSFER_PROTOCOL_VERSION });
-    await settle();
+    // Wait for the chunks, not a fixed delay: a slow runner reads the blob more slowly.
+    await vi.waitFor(() => expect(sent).toHaveLength(3));
 
     expect(sent.every((message) => message.byteLength <= 1024)).toBe(true);
     const decoded = sent.map((message) => decodeChunk(message));
