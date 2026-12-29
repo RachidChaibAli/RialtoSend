@@ -3,8 +3,9 @@ import type { ControlMessage } from '../types/transfer.types';
 import { signalingService } from './signaling.service';
 import { isDebugLoggingEnabled, logger } from '../utils/logger';
 
-type ControlMessageListener = (msg: ControlMessage) => void;
-type BinaryChunkListener = (chunk: ArrayBuffer) => void;
+// Listeners may be async; a rejection is logged by notifyListeners.
+type ControlMessageListener = (msg: ControlMessage) => void | Promise<void>;
+type BinaryChunkListener = (chunk: ArrayBuffer) => void | Promise<void>;
 type ConnectionStateListener = (state: RTCPeerConnectionState) => void;
 type ErrorListener = (error: Error) => void;
 
@@ -16,9 +17,9 @@ const STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:openrelay.metered.ca:80' },
 ];
 
-// Send backpressure: pause above 512 KB buffered, resume when it drains to 64 KB.
+// Send backpressure: pause above 512 KB buffered, resume when it drains to 256 KB.
 const HIGH_WATER_MARK = 512 * 1024;
-const LOW_WATER_MARK = 64 * 1024;
+const LOW_WATER_MARK = 256 * 1024;
 
 // 64 KiB keeps SCTP messages small enough to avoid fragmentation and head-of-line blocking.
 const MAX_CHUNK_SIZE = 64 * 1024;
@@ -72,6 +73,12 @@ declare global {
 function describeCandidate(candidate: CandidateStats | undefined): string {
   if (!candidate) return 'unknown';
   return `${candidate.candidateType ?? 'unknown'} (${candidate.protocol ?? '?'} ${candidate.address ?? '?'}:${candidate.port ?? '?'})`;
+}
+
+function notifyListeners<T>(listeners: Set<(value: T) => void | Promise<void>>, value: T): void {
+  for (const listener of listeners) {
+    Promise.resolve(listener(value)).catch((err: unknown) => logger.error('[WebRTC] Message listener failed:', err));
+  }
 }
 
 function toError(err: unknown, fallback: string): Error {
@@ -210,7 +217,7 @@ export class WebRTCService {
         return;
       }
       logger.debug('[WebRTC] Control message received:', msg.type, msg);
-      this.controlListeners.forEach((listener) => listener(msg));
+      notifyListeners(this.controlListeners, msg);
     };
   }
 
@@ -241,7 +248,7 @@ export class WebRTCService {
     channel.onmessage = (event: MessageEvent<unknown>) => {
       const data = event.data;
       if (data instanceof ArrayBuffer) {
-        this.binaryListeners.forEach((listener) => listener(data));
+        notifyListeners(this.binaryListeners, data);
       }
     };
   }

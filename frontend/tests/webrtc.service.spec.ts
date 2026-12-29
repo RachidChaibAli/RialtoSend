@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { MockRTCPeerConnection, MockRTCDataChannel } from './mocks/webrtc.mock';
 import { WebRTCService } from '../src/services/webrtc.service';
 import { signalingService } from '../src/services/signaling.service';
+import { logger } from '../src/utils/logger';
 
 describe('WebRTCService State Machine & Channels (FE-RTC)', () => {
   let service: WebRTCService;
@@ -76,6 +77,23 @@ describe('WebRTCService State Machine & Channels (FE-RTC)', () => {
         expect(url.toLowerCase()).toContain('stun:');
       }
     }
+  });
+
+  it('FE-RTC-10: a rejected async message listener is logged and does not stop the other listeners', async () => {
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    await service.startPair(false);
+    const dataChannel = new MockRTCDataChannel('p2p-data');
+    mockPc.simulateRemoteDataChannel(dataChannel);
+
+    const failure = new Error('handler failed');
+    const other = vi.fn();
+    service.onBinaryChunk(() => Promise.reject(failure));
+    service.onBinaryChunk(other);
+    dataChannel.simulateMessage(new ArrayBuffer(4));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(other).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith('[WebRTC] Message listener failed:', failure);
   });
 
   it('FE-RTC-04 & FE-RTC-05: Remote ICE candidates are queued before remoteDescription and flushed after', async () => {

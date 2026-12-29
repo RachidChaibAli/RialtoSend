@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { ArrowDown, ArrowUp, CheckCircle2, Loader2, X, XCircle } from 'lucide-react';
 import { useTransferStore } from '../../stores/useTransferStore';
 import type { TransferProgress, TransferStatus } from '../../types/transfer.types';
@@ -32,24 +32,25 @@ function statusLabel(status: TransferStatus, t: AppTranslations): string {
 }
 
 /** Announces transfers that just finished through one polite live region. */
-function useFinishedAnnouncement(transfers: TransferProgress[], t: AppTranslations): string {
-  const previous = useRef<Map<string, TransferStatus>>(new Map());
+function useFinishedAnnouncement(transfers: Record<string, TransferProgress>, t: AppTranslations): string {
+  const [previous, setPrevious] = useState<Record<string, TransferProgress>>({});
   const [announcement, setAnnouncement] = useState('');
 
-  useEffect(() => {
+  // Compared during render, not in an effect, so the announcement does not need a second render.
+  if (transfers !== previous) {
+    setPrevious(transfers);
     const finished: string[] = [];
-    for (const transfer of transfers) {
-      const before = previous.current.get(transfer.fileId);
+    for (const transfer of Object.values(transfers)) {
+      const before: TransferStatus | undefined = previous[transfer.fileId]?.status;
       if (before !== transfer.status && ANNOUNCED_STATUSES.includes(transfer.status)) {
         const error = transfer.errorKey ? ` ${t.errors[transfer.errorKey]}` : '';
         finished.push(`${transfer.name}: ${statusLabel(transfer.status, t)}.${error}`);
       }
     }
-    previous.current = new Map(transfers.map((transfer) => [transfer.fileId, transfer.status]));
     if (finished.length > 0) {
       setAnnouncement(finished.join(' '));
     }
-  }, [transfers, t]);
+  }
 
   return announcement;
 }
@@ -145,7 +146,7 @@ export function TransferProgressList() {
   const clearFinished = useTransferStore((s) => s.clearFinished);
   const { t } = useI18n();
   const transferList = Object.values(transfers);
-  const announcement = useFinishedAnnouncement(transferList, t);
+  const announcement = useFinishedAnnouncement(transfers, t);
 
   const hasFinished = transferList.some((item) => FINISHED_STATUSES.includes(item.status));
 

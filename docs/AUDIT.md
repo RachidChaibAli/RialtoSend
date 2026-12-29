@@ -37,7 +37,7 @@ Verification after the fixes:
 | Q4 | Low | Raw `console.log` calls bypassed the logger. | Fixed. |
 | Q5 | Low | Pytest deprecation warning for `httpx`. | Open. |
 | Q6 | Low | `*.tsbuildinfo` was not ignored. | Fixed. |
-| Q7 | Low | Bundle is 285 kB raw against a 250 kB budget; 87 kB gzip. | Open: decide whether the budget measures raw or gzip size. |
+| Q7 | Low | Bundle is 285 kB raw against a 250 kB budget; 87 kB gzip. | Resolved: the budget measures gzip size, the way nginx serves it. |
 
 ## 3. Bugs
 

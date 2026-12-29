@@ -226,7 +226,7 @@ function OfferPrompt({ offer, onReject }: OfferPromptProps) {
         </button>
         <button
           type="button"
-          onClick={handleAccept}
+          onClick={() => void handleAccept()}
           disabled={acceptDisabled}
           className="flex-1 cursor-pointer rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
         >

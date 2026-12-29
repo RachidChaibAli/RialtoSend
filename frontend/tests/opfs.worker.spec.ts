@@ -100,7 +100,7 @@ describe('OPFS worker (FE-WRK)', () => {
     await send({ id: 3, op: 'write', key: 's1/0', offset: 0, data: new Uint8Array([1, 2]) });
     expect((await send({ id: 4, op: 'close', key: 's1/0' })).ok).toBe(true);
 
-    const file = (await (await (await root.getDirectoryHandle('incoming')).getDirectoryHandle('s1')).getFileHandle('0')) as FakeFile;
+    const file = await (await (await root.getDirectoryHandle('incoming')).getDirectoryHandle('s1')).getFileHandle('0');
     expect([...(file.handle?.bytes ?? [])]).toEqual([1, 2, 3, 4]);
     expect(file.handle?.closed).toBe(true);
   });

@@ -48,8 +48,21 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npx tsc -b
+      - run: npm run lint
       - run: npm test
       - run: npm run build
+      - name: Bundle budget (250 kB gzip)
+        # Level 1 matches nginx's default gzip_comp_level; default.conf does not set one.
+        run: |
+          total=0
+          for f in dist/assets/*.js dist/assets/*.css; do
+            total=$((total + $(gzip -1 -c "$f" | wc -c)))
+          done
+          echo "Bundle: $total B gzip (budget 250000 B)"
+          if [ "$total" -gt 250000 ]; then
+            echo "::error::Frontend bundle is $total B gzip, over the 250 kB budget (openspec/config.yaml)"
+            exit 1
+          fi
       - name: Bundle size summary
         run: |
           {

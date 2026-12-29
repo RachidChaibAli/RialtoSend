@@ -29,7 +29,7 @@ if (typeof Blob !== 'undefined' && !Blob.prototype.arrayBuffer) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result as ArrayBuffer);
-      reader.onerror = () => reject(reader.error);
+      reader.onerror = () => reject(reader.error ?? new Error('FileReader failed'));
       reader.readAsArrayBuffer(this);
     });
   };
@@ -392,7 +392,7 @@ describe('TransferStore failure handling (FE-TRF-FAIL)', () => {
       useTransferStore.setState({ pendingOffer: offer, offerStorage: { mode: 'opfs' } });
       await useTransferStore.getState().acceptOffer('offer-slow');
 
-      // The second chunk takes the unconfirmed bytes above 8 MB, so its write waits for the disk.
+      // The disk is blocked, so both writes stay unconfirmed.
       const pendingWrites = [chunk(0, 0, 1024), chunk(0, 1024, size - 1024)].flatMap((message) =>
         [...binary()].map((listener) => listener(message))
       );

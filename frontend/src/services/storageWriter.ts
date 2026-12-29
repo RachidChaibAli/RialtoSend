@@ -12,9 +12,6 @@ export interface IStorageWriter {
   abort(reason?: string): Promise<void>;
 }
 
-/** Above this many bytes posted to the worker and not yet confirmed, writeChunk waits. */
-export const OPFS_IN_FLIGHT_HIGH_WATER_MARK = 8 * 1024 * 1024;
-
 /**
  * Writes one received file to OPFS through the worker (`opfsClient`).
  * Writes are confirmed asynchronously; a failed write is reported by the next
@@ -23,17 +20,15 @@ export const OPFS_IN_FLIGHT_HIGH_WATER_MARK = 8 * 1024 * 1024;
 export class OpfsWriter implements IStorageWriter {
   /** Resolves when the OPFS file is open; rejects if it cannot be created. */
   readonly ready: Promise<void>;
-  private inFlightBytes = 0;
   private inFlight = new Set<Promise<void>>();
   private error: Error | null = null;
 
   constructor(readonly key: string) {
     this.ready = opfsClient.open(key);
-    this.track(this.ready, 0);
+    this.track(this.ready);
   }
 
-  private track(write: Promise<void>, bytes: number): void {
-    this.inFlightBytes += bytes;
+  private track(write: Promise<void>): void {
     const tracked = write
       .catch((err: unknown) => {
         // Writes already queued behind a failed one fail the same way: log the first only.
@@ -42,7 +37,6 @@ export class OpfsWriter implements IStorageWriter {
         logger.error(`[OpfsWriter] ${this.key} failed:`, err);
       })
       .finally(() => {
-        this.inFlightBytes -= bytes;
         this.inFlight.delete(tracked);
       });
     this.inFlight.add(tracked);
@@ -50,11 +44,7 @@ export class OpfsWriter implements IStorageWriter {
 
   async writeChunk(offset: number, chunk: Uint8Array): Promise<void> {
     if (this.error) throw this.error;
-    this.track(opfsClient.write(this.key, offset, chunk), chunk.byteLength);
-    while (this.inFlightBytes > OPFS_IN_FLIGHT_HIGH_WATER_MARK && !this.error) {
-      await Promise.race(this.inFlight);
-    }
-    if (this.error) throw this.error;
+    this.track(opfsClient.write(this.key, offset, chunk));
   }
 
   async complete(): Promise<void> {

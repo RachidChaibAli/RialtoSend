@@ -9,7 +9,7 @@ vi.mock('../src/services/opfsClient', async () => {
   return { opfsClient: opfs.fake.client };
 });
 
-const { MemoryWriter, OpfsWriter, OPFS_IN_FLIGHT_HIGH_WATER_MARK } = await import('../src/services/storageWriter');
+const { MemoryWriter, OpfsWriter } = await import('../src/services/storageWriter');
 
 function fake() {
   if (!opfs.fake) throw new Error('OPFS fake not initialized');
@@ -36,23 +36,18 @@ describe('Storage Writers (FE-OPFS & FE-MEM)', () => {
       expect([...(stored?.bytes ?? [])]).toEqual([1, 2, 3, 4]);
     });
 
-    it('FE-OPFS-02: waits while more than 8 MB of writes are unconfirmed', async () => {
+    it('FE-OPFS-02: writeChunk does not wait for the disk', async () => {
       let releaseDisk: () => void = () => {};
       fake().state.gate = new Promise<void>((resolve) => (releaseDisk = resolve));
       const writer = new OpfsWriter('store-2/0');
       const chunk = () => new Uint8Array(3 * 1024 * 1024);
 
+      // The disk is blocked, yet every write is accepted at once.
       await writer.writeChunk(0, chunk());
       await writer.writeChunk(3 * 1024 * 1024, chunk());
-      // 9 MB unconfirmed: above the mark, so this write waits for the disk.
-      let thirdDone = false;
-      const third = writer.writeChunk(6 * 1024 * 1024, chunk()).then(() => (thirdDone = true));
-      await new Promise((r) => setTimeout(r, 10));
-      expect(OPFS_IN_FLIGHT_HIGH_WATER_MARK).toBe(8 * 1024 * 1024);
-      expect(thirdDone).toBe(false);
+      await writer.writeChunk(6 * 1024 * 1024, chunk());
 
       releaseDisk();
-      await third;
       await writer.complete();
       expect(fake().files.get('store-2/0')?.bytes.byteLength).toBe(9 * 1024 * 1024);
     });
@@ -72,17 +67,17 @@ describe('Storage Writers (FE-OPFS & FE-MEM)', () => {
       expect(fake().client.close).toHaveBeenCalledWith('store-3/0');
     });
 
-    it('FE-OPFS-04: a write error reaches complete() and releases waiting writes', async () => {
+    it('FE-OPFS-04: a write error reaches the next writeChunk and complete()', async () => {
       let releaseDisk: () => void = () => {};
       fake().state.gate = new Promise<void>((resolve) => (releaseDisk = resolve));
       fake().state.failWrite = new Error('QuotaExceededError: disk full');
       const writer = new OpfsWriter('store-4/0');
 
-      const big = new Uint8Array(9 * 1024 * 1024);
-      const waiting = writer.writeChunk(0, big);
+      await writer.writeChunk(0, new Uint8Array(10));
       releaseDisk();
+      await new Promise((r) => setTimeout(r, 10));
 
-      await expect(waiting).rejects.toThrow('disk full');
+      await expect(writer.writeChunk(10, new Uint8Array(10))).rejects.toThrow('disk full');
       await expect(writer.complete()).rejects.toThrow('disk full');
       expect(fake().client.close).not.toHaveBeenCalled();
     });

@@ -74,7 +74,7 @@ export function PeerIdentityCard() {
           <div className="relative flex items-center gap-2">
             <button
               type="button"
-              onClick={handleCopy}
+              onClick={() => void handleCopy()}
               aria-label={t.identity.copyAriaLabel}
               className="flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
             >

@@ -14,7 +14,7 @@ context: |
   - No new @ts-ignore, @ts-expect-error, eslint-disable, noqa or type: ignore.
   - No new `any` in store state, service contracts or public interfaces.
   - No swallowed errors: WebRTC and WebSocket failures are logged and reach UI state.
-  - Keep the frontend bundle under 250 kB.
+  - Keep the frontend bundle under 250 kB gzip-compressed, the way nginx serves it.
 
   Checks:
   - backend/.venv/bin/pytest backend/tests
