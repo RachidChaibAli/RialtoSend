@@ -3,6 +3,8 @@ import { logger } from '../utils/logger';
 
 type MessageListener = (msg: ServerMessage) => void;
 type StatusListener = (state: ConnectionState) => void;
+/** Receives the WebSocket close code (1006 when the connection dropped or was refused). */
+type CloseListener = (code: number) => void;
 
 const INITIAL_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 30000;
@@ -11,6 +13,7 @@ export class SignalingService {
   private ws: WebSocket | null = null;
   private messageListeners = new Set<MessageListener>();
   private statusListeners = new Set<StatusListener>();
+  private closeListeners = new Set<CloseListener>();
   private isExplicitDisconnect = false;
   private reconnectTimer: number | null = null;
   private reconnectAttempts = 0;
@@ -59,6 +62,7 @@ export class SignalingService {
         reconnecting,
       });
       this.ws = null;
+      this.closeListeners.forEach((listener) => listener(event.code));
       this.emitStatus('disconnected');
       if (reconnecting && !this.reconnectTimer) {
         const delay = Math.min(INITIAL_RECONNECT_DELAY_MS * 2 ** this.reconnectAttempts, MAX_RECONNECT_DELAY_MS);
@@ -113,6 +117,11 @@ export class SignalingService {
   onStatusChange(listener: StatusListener): () => void {
     this.statusListeners.add(listener);
     return () => this.statusListeners.delete(listener);
+  }
+
+  onClose(listener: CloseListener): () => void {
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
   }
 
   private emitStatus(state: ConnectionState): void {

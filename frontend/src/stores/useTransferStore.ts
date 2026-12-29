@@ -16,6 +16,7 @@ import { opfsClient } from '../services/opfsClient';
 import { copyToTarget, downloadRetentionMs, triggerDownload, type ExportTarget } from '../services/fileExport';
 import { detectStorage, requestPersistence, sweepLeftovers, type StorageMode } from '../services/storageSupport';
 import { generateUUID } from '../utils/uuid';
+import { MAX_FILES_PER_OFFER, checkOfferLimits } from '../services/controlMessage';
 import { isDebugLoggingEnabled, logger } from '../utils/logger';
 
 /** Receiver: how long to wait for trailing bytes after `file_complete`. */
@@ -47,6 +48,7 @@ function isDiskFull(err: unknown): boolean {
 function stopCodeErrorKey(code: TransferStopCode | undefined): TransferErrorKey | undefined {
   if (code === 'protocol_version') return 'protocolVersionMismatch';
   if (code === 'disk_full') return 'peerDiskFull';
+  if (code === 'invalid_offer') return 'invalidOffer';
   return undefined;
 }
 
@@ -69,6 +71,8 @@ interface TransferStore {
   offerStorage: OfferStorage | null;
   transfers: Record<string, TransferProgress>;
   isSending: boolean;
+  /** An offer error with no file rows to show it on: an invalid incoming offer or a refused selection. */
+  notice: TransferErrorKey | null;
 
   // Actions
   initTransferEvents: () => () => void;
@@ -79,6 +83,7 @@ interface TransferStore {
   cancelTransfer: (fileId: string) => void;
   clearFinished: () => void;
   resetSessionTransfers: (clearAll?: boolean) => void;
+  clearNotice: () => void;
 }
 
 type SetState = (fn: (state: TransferStore) => Partial<TransferStore>) => void;
@@ -586,6 +591,7 @@ async function startSendingFiles(set: SetState, offer: OutgoingOffer, agreedChun
 let leftoversSwept = false;
 
 const VERSION_MISMATCH_REASON = 'Transfer protocol version mismatch';
+const INVALID_OFFER_REASON = 'Offer outside the offer limits';
 
 export const useTransferStore = create<TransferStore>((set, get) => {
   /** Local side of a cancellation, whichever side started it. */
@@ -634,11 +640,18 @@ export const useTransferStore = create<TransferStore>((set, get) => {
     switch (msg.type) {
       case 'file_offer':
         logger.debug('[Transfer] Offer received:', msg.offer.offerId, msg.offer.files.length, 'files');
+        if (!checkOfferLimits(msg.offer)) {
+          // No rows: the offer may list too many files to show.
+          logger.warn(`[Transfer] Rejected offer ${msg.offer.offerId}: outside the offer limits`);
+          webrtcService.sendControl({ type: 'file_reject', offerId: msg.offer.offerId, reason: INVALID_OFFER_REASON, code: 'invalid_offer' });
+          set({ notice: 'invalidOffer' });
+          break;
+        }
         if (msg.offer.protocolVersion !== TRANSFER_PROTOCOL_VERSION) {
           rejectIncompatibleOffer(msg.offer);
           break;
         }
-        set({ pendingOffer: msg.offer, offerStorage: null });
+        set({ pendingOffer: msg.offer, offerStorage: null, notice: null });
         void evaluateOfferStorage(msg.offer);
         break;
 
@@ -664,11 +677,11 @@ export const useTransferStore = create<TransferStore>((set, get) => {
           outgoingOffer = null;
           set({ isSending: false });
         }
-        const isVersionMismatch = msg.code === 'protocol_version';
+        const errorKey = stopCodeErrorKey(msg.code);
         patchActiveOfferTransfers(set, msg.offerId, {
-          status: isVersionMismatch ? 'failed' : 'cancelled',
+          status: errorKey ? 'failed' : 'cancelled',
           error: msg.reason || 'Rejected by peer',
-          errorKey: isVersionMismatch ? 'protocolVersionMismatch' : undefined,
+          errorKey,
         });
         break;
       }
@@ -697,6 +710,7 @@ export const useTransferStore = create<TransferStore>((set, get) => {
     offerStorage: null,
     transfers: {},
     isSending: false,
+    notice: null,
 
     initTransferEvents: () => {
       if (!leftoversSwept) {
@@ -714,6 +728,11 @@ export const useTransferStore = create<TransferStore>((set, get) => {
 
     sendOffer: async (files: File[], senderName = '') => {
       if (files.length === 0 || outgoingOffer) return;
+      if (files.length > MAX_FILES_PER_OFFER) {
+        logger.warn(`[Transfer] Refused to offer ${files.length} files (limit ${MAX_FILES_PER_OFFER})`);
+        set(() => ({ notice: 'tooManyFiles' }));
+        return;
+      }
 
       const offerId = generateUUID();
       const chunkSize = webrtcService.getMaxChunkSize();
@@ -727,19 +746,23 @@ export const useTransferStore = create<TransferStore>((set, get) => {
         chunkSize,
       }));
 
-      const initialTransfers = offerRows(offerId, metadata, 'upload');
+      const offer: TransferOfferPayload = {
+        offerId,
+        senderName,
+        files: metadata,
+        totalBytes: files.reduce((acc, f) => acc + f.size, 0),
+        supportedMaxChunkSize: chunkSize,
+        protocolVersion: TRANSFER_PROTOCOL_VERSION,
+      };
+      if (!checkOfferLimits(offer)) {
+        logger.warn('[Transfer] Refused to send an offer outside the offer limits');
+        set(() => ({ notice: 'invalidOffer' }));
+        return;
+      }
 
-      const sent = webrtcService.sendControl({
-        type: 'file_offer',
-        offer: {
-          offerId,
-          senderName,
-          files: metadata,
-          totalBytes: files.reduce((acc, f) => acc + f.size, 0),
-          supportedMaxChunkSize: chunkSize,
-          protocolVersion: TRANSFER_PROTOCOL_VERSION,
-        },
-      });
+      const initialTransfers = offerRows(offerId, metadata, 'upload');
+      set(() => ({ notice: null }));
+      const sent = webrtcService.sendControl({ type: 'file_offer', offer });
 
       if (!sent) {
         for (const id of Object.keys(initialTransfers)) {
@@ -832,7 +855,7 @@ export const useTransferStore = create<TransferStore>((set, get) => {
       void resetReceiver('Session terminated');
 
       if (clearAll) {
-        set({ pendingOffer: null, offerStorage: null, transfers: {}, isSending: false });
+        set({ pendingOffer: null, offerStorage: null, transfers: {}, isSending: false, notice: null });
         return;
       }
       set((state) => {
@@ -842,8 +865,10 @@ export const useTransferStore = create<TransferStore>((set, get) => {
             updated[id] = { ...transfer, status: 'failed', error: 'Connection lost', speedBytesPerSec: 0, etaSeconds: 0 };
           }
         }
-        return { pendingOffer: null, offerStorage: null, transfers: updated, isSending: false };
+        return { pendingOffer: null, offerStorage: null, transfers: updated, isSending: false, notice: null };
       });
     },
+
+    clearNotice: () => set({ notice: null }),
   };
 });

@@ -1,7 +1,10 @@
-import pytest
-from starlette.testclient import TestClient
+import re
 
-from backend.main import app, manager
+import pytest
+from starlette.websockets import WebSocketDisconnect
+
+from backend.main import manager
+from backend.names import generate_display_name
 
 
 @pytest.fixture(autouse=True)
@@ -13,17 +16,13 @@ def clean_manager():
     manager.display_name_to_id.clear()
 
 
-def test_health_endpoint():
-    client = TestClient(app)
+def test_health_endpoint(client):
     response = client.get("/health")
     assert response.status_code == 200
-    data = response.json()
-    assert data["status"] == "ok"
-    assert data["active_clients"] == 0
+    assert response.json() == {"status": "ok"}
 
 
-def test_websocket_connect_and_welcome():
-    client = TestClient(app)
+def test_websocket_connect_and_welcome(client):
     with client.websocket_connect("/ws") as ws:
         msg = ws.receive_json()
         assert msg["type"] == "welcome"
@@ -31,8 +30,7 @@ def test_websocket_connect_and_welcome():
         assert "displayName" in msg
 
 
-def test_pairing_and_signaling_flow():
-    client = TestClient(app)
+def test_pairing_and_signaling_flow(client):
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b:
         # 1. Welcome messages
         welcome_a = ws_a.receive_json()
@@ -85,8 +83,7 @@ def test_pairing_and_signaling_flow():
         assert signal_b["payload"] == {"type": "offer", "sdp": "fake_sdp"}
 
 
-def test_pairing_rejection():
-    client = TestClient(app)
+def test_pairing_rejection(client):
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b:
         welcome_a = ws_a.receive_json()
         welcome_b = ws_b.receive_json()
@@ -109,8 +106,7 @@ def test_pairing_rejection():
         assert rejected_a["fromSessionId"] == welcome_b["sessionId"]
 
 
-def test_peer_unavailable_generic_error():
-    client = TestClient(app)
+def test_peer_unavailable_generic_error(client):
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b, client.websocket_connect("/ws") as ws_c:
         ws_a.receive_json()
         welcome_b = ws_b.receive_json()
@@ -150,8 +146,7 @@ def test_peer_unavailable_generic_error():
         assert "offline, busy, or unavailable" in err2["message"]
 
 
-def test_invalid_client_message_rejected_by_pydantic():
-    client = TestClient(app)
+def test_invalid_client_message_rejected_by_pydantic(client):
     with client.websocket_connect("/ws") as ws:
         ws.receive_json()  # welcome
 
@@ -168,8 +163,7 @@ def test_invalid_client_message_rejected_by_pydantic():
         assert err2["code"] == "INVALID_MESSAGE"
 
 
-def test_signal_type_validation():
-    client = TestClient(app)
+def test_signal_type_validation(client):
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b:
         welcome_a = ws_a.receive_json()
         welcome_b = ws_b.receive_json()
@@ -188,19 +182,18 @@ def test_signal_type_validation():
         assert err["code"] == "INVALID_MESSAGE"
 
 
-def test_oversized_payload_rejected():
-    client = TestClient(app)
+def test_oversized_payload_closes_the_connection(client):
     with client.websocket_connect("/ws") as ws:
         ws.receive_json()  # welcome
 
         # Payload over 64 KB
-        huge_data = "x" * (70 * 1024)
-        ws.send_text(huge_data)
-        err = ws.receive_json()
-        assert err["type"] == "error"
-        assert err["code"] == "INVALID_MESSAGE"
-        assert "too large" in err["message"].lower()
+        ws.send_text("x" * (70 * 1024))
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 1009
 
 
-
-
+def test_display_names_have_six_digit_tags():
+    pattern = re.compile(r"^[A-Za-z]+ [A-Za-z]+#\d{6}$")
+    names = [generate_display_name() for _ in range(1000)]
+    assert all(pattern.match(name) for name in names)

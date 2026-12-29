@@ -10,12 +10,12 @@ Every message contains a mandatory `type` string attribute indicating the messag
 ## 2. Server-to-Client Messages
 
 ### 2.1. `welcome`
-Sent immediately after the WebSocket handshake is accepted.
+Sent immediately after the WebSocket handshake is accepted. `displayName` has the form `Adjective Noun#NNNNNN`; the six digits come from a cryptographically secure random source.
 ```json
 {
   "type": "welcome",
   "sessionId": "c3d4e5f6-7a8b-4c0d-9e1f-2a3b4c5d6e7f",
-  "displayName": "Red Strawberry#2233"
+  "displayName": "Red Strawberry#022331"
 }
 ```
 
@@ -25,7 +25,7 @@ Sent to Peer B when Peer A requests to connect with B.
 {
   "type": "incoming_request",
   "fromSessionId": "c3d4e5f6-7a8b-4c0d-9e1f-2a3b4c5d6e7f",
-  "fromDisplayName": "Red Strawberry#2233"
+  "fromDisplayName": "Red Strawberry#022331"
 }
 ```
 
@@ -35,7 +35,7 @@ Sent to both peers when the target peer accepts the pairing request.
 {
   "type": "pair_accepted",
   "peerId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
-  "peerDisplayName": "Blue Mango#7741",
+  "peerDisplayName": "Blue Mango#774105",
   "initiator": true
 }
 ```
@@ -43,11 +43,14 @@ Sent to both peers when the target peer accepts the pairing request.
 
 ### 2.4. `pair_rejected`
 Sent to the initiator if the target peer rejects the connection request. Also sent to the other party of a pending request when the requester sends `leave_pair` or disconnects (message `"Pairing request was cancelled"` or `"Peer disconnected while request was pending"`); in that case `fromSessionId` is the requester. Clients must not rely on `message` text: it is informational only.
+
+A pending request expires 60 seconds after `request_pair` if the target has not answered. Both parties then receive `pair_rejected` with `"reason": "timeout"`, each with `fromSessionId` set to the other party. `reason` is `null` in every other case.
 ```json
 {
   "type": "pair_rejected",
   "fromSessionId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
-  "message": "Peer declined the connection request"
+  "message": "Peer declined the connection request",
+  "reason": null
 }
 ```
 
@@ -93,6 +96,21 @@ Common error codes:
 - `INVALID_STATE`: Action not allowed in client's current state.
 - `NOT_PAIRED`: Attempted to send a WebRTC signal without an active pair.
 - `INVALID_MESSAGE`: Malformed message payload or missing required fields.
+- `RATE_LIMITED`: More than 5 `request_pair` messages in a minute. The request was not forwarded and the client's state is unchanged.
+
+---
+
+## 2.8. Limits and close codes
+
+The server closes a connection with one of these codes:
+
+| Code | When |
+|---|---|
+| `1008` (policy violation) | The client sent more than 30 messages per second on average (burst of 100), more than one invalid message per second (burst of 10), or left 256 server messages unread. |
+| `1009` (message too big) | A message was larger than 64 KiB (65536 bytes). It is not processed. |
+| `1013` (try again later) | The server already holds 2000 sessions. The socket is closed before `welcome`. |
+
+Before a connection reaches the server, nginx refuses with HTTP 403 a `/ws` handshake whose `Origin` is not the site's own origin, and with HTTP 429 more than 10 concurrent sockets or 30 handshakes per minute (burst of 20) from one IP. A browser sees either as close code `1006`.
 
 ---
 
@@ -103,7 +121,7 @@ Sent by Peer A to initiate a connection with Peer B by display name or session I
 ```json
 {
   "type": "request_pair",
-  "target": "Blue Mango#7741"
+  "target": "Blue Mango#774105"
 }
 ```
 

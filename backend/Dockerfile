@@ -19,6 +19,7 @@ WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONPATH="/app/src" \
+    PYTHONDONTWRITEBYTECODE=1 \
     LOG_LEVEL=INFO
 
 COPY src/ ./src/
@@ -26,5 +27,9 @@ COPY pyproject.toml ./
 
 EXPOSE 8000
 
+# No root at runtime; the root filesystem is read-only in compose
+USER 10001
+
 # Single worker on purpose: sessions live in process memory
-CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# --ws-max-size drops frames over 64 KiB before they are buffered (MAX_MESSAGE_SIZE_BYTES)
+CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--ws-max-size", "65536"]

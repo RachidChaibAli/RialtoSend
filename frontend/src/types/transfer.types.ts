@@ -14,10 +14,16 @@ export type TransferStatus =
 export const TRANSFER_PROTOCOL_VERSION = 2;
 
 /** Machine-readable reason carried by `file_reject` and `transfer_cancel`. */
-export type TransferStopCode = 'protocol_version' | 'disk_full';
+export type TransferStopCode = 'protocol_version' | 'disk_full' | 'invalid_offer';
 
 /** Transfer errors shown to the user; each is a key of `translations.errors`. */
-export type TransferErrorKey = 'protocolVersionMismatch' | 'exportFailed' | 'diskFull' | 'peerDiskFull';
+export type TransferErrorKey =
+  | 'protocolVersionMismatch'
+  | 'exportFailed'
+  | 'diskFull'
+  | 'peerDiskFull'
+  | 'invalidOffer'
+  | 'tooManyFiles';
 
 export interface FileMetadata {
   id: string;

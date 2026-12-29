@@ -1,6 +1,7 @@
 import type { SignalBody } from '../types/signaling.types';
 import type { ControlMessage } from '../types/transfer.types';
 import { signalingService } from './signaling.service';
+import { parseControlMessage } from './controlMessage';
 import { isDebugLoggingEnabled, logger } from '../utils/logger';
 
 // Listeners may be async; a rejection is logged by notifyListeners.
@@ -208,12 +209,11 @@ export class WebRTCService {
     channel.onclose = () => logger.info(`[WebRTC] Control channel "${channel.label}" closed`);
     channel.onerror = (event) => logger.error(`[WebRTC] Control channel "${channel.label}" error:`, event);
 
-    channel.onmessage = (event: MessageEvent<string>) => {
-      let msg: ControlMessage;
-      try {
-        msg = JSON.parse(event.data) as ControlMessage;
-      } catch (err) {
-        logger.error('[WebRTC] Failed to parse control message:', err);
+    channel.onmessage = (event: MessageEvent<unknown>) => {
+      const msg = typeof event.data === 'string' ? parseControlMessage(event.data) : null;
+      if (!msg) {
+        // Not JSON, an unknown type or the wrong shape: nothing acts on it.
+        logger.warn('[WebRTC] Ignored an invalid control message');
         return;
       }
       logger.debug('[WebRTC] Control message received:', msg.type, msg);

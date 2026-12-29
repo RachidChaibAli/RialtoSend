@@ -15,6 +15,7 @@ FROM nginx:1.30-alpine AS runner
 # openssl generates the self-signed fallback certificate at startup
 RUN apk add --no-cache openssl
 
+COPY nginx/nginx.conf /etc/nginx/nginx.conf
 COPY nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY nginx/security-headers.conf nginx/proxy-headers.conf /etc/nginx/snippets/
 COPY --chmod=755 nginx/40-tls-certificate.sh /docker-entrypoint.d/

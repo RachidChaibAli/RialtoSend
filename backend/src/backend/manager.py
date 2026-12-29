@@ -1,8 +1,38 @@
-from dataclasses import dataclass
+import asyncio
+from dataclasses import dataclass, field
+from typing import Any
 
 from fastapi import WebSocket
 
+from backend import limits
+from backend.limits import TokenBucket
 from backend.schemas import ClientState
+
+
+@dataclass(frozen=True)
+class CloseRequest:
+    """Queued after a session's last messages: the writer closes the socket once they are sent."""
+
+    code: int
+
+
+OutboundItem = dict[str, Any] | CloseRequest
+
+
+def _message_bucket() -> TokenBucket:
+    return TokenBucket(limits.MESSAGE_RATE_PER_S, limits.MESSAGE_BURST)
+
+
+def _invalid_bucket() -> TokenBucket:
+    return TokenBucket(limits.INVALID_RATE_PER_S, limits.INVALID_BURST)
+
+
+def _pair_request_bucket() -> TokenBucket:
+    return TokenBucket(limits.PAIR_REQUEST_RATE_PER_S, limits.PAIR_REQUEST_BURST)
+
+
+def _outbox() -> "asyncio.Queue[OutboundItem]":
+    return asyncio.Queue(maxsize=limits.OUTBOUND_QUEUE_MAX)
 
 
 @dataclass
@@ -13,15 +43,32 @@ class ClientSession:
     state: ClientState = ClientState.IDLE
     pending_peer_id: str | None = None
     paired_peer_id: str | None = None
+    # Messages waiting to be written by `writer_task`, so a client that does not read never blocks a sender
+    outbox: "asyncio.Queue[OutboundItem]" = field(default_factory=_outbox)
+    writer_task: "asyncio.Task[None] | None" = None
+    # Shared with the other party of a pending request; expires the request
+    pair_timer: asyncio.TimerHandle | None = None
+    # Set once the server has decided to end the session; later messages are ignored
+    closed: bool = False
+    message_bucket: TokenBucket = field(default_factory=_message_bucket)
+    invalid_bucket: TokenBucket = field(default_factory=_invalid_bucket)
+    pair_request_bucket: TokenBucket = field(default_factory=_pair_request_bucket)
+
+    def cancel_pair_timer(self) -> None:
+        if self.pair_timer:
+            self.pair_timer.cancel()
+            self.pair_timer = None
 
     def reset(self) -> None:
         """Reset session to idle state without any pending or active peer."""
+        self.cancel_pair_timer()
         self.state = ClientState.IDLE
         self.pending_peer_id = None
         self.paired_peer_id = None
 
     def set_paired(self, peer_id: str) -> None:
         """Transition session to paired state with given peer."""
+        self.cancel_pair_timer()
         self.state = ClientState.PAIRED
         self.paired_peer_id = peer_id
         self.pending_peer_id = None
@@ -59,14 +106,3 @@ class ConnectionManager:
             return self.sessions[clean_target]
         sid = self.display_name_to_id.get(clean_target.lower())
         return self.sessions.get(sid) if sid else None
-
-    async def send_json(self, session_id: str, data: dict) -> bool:
-        """Send JSON payload to peer WebSocket safely without raising exceptions."""
-        session = self.get_by_id(session_id)
-        if session:
-            try:
-                await session.websocket.send_json(data)
-                return True
-            except (RuntimeError, OSError):
-                return False
-        return False

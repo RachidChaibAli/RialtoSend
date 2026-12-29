@@ -1,7 +1,7 @@
 import pytest
-from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
-from backend.main import app, manager
+from backend.main import manager
 from backend.schemas import MAX_MESSAGE_SIZE_BYTES, ClientState, ErrorCode
 
 
@@ -18,9 +18,8 @@ def clean_manager():
 # 1. State Machine Transitions Matrix (BE-TR-01 to BE-TR-13)
 # ==============================================================================
 
-def test_be_tr_01_idle_request_pair_success():
+def test_be_tr_01_idle_request_pair_success(client):
     """BE-TR-01: IDLE peer can request pair with another IDLE peer."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b:
         welcome_a = ws_a.receive_json()
         welcome_b = ws_b.receive_json()
@@ -38,9 +37,8 @@ def test_be_tr_01_idle_request_pair_success():
         assert manager.get_by_id(welcome_b["sessionId"]).state == ClientState.INCOMING_REQUEST
 
 
-def test_be_tr_02_outgoing_request_cannot_request_pair():
+def test_be_tr_02_outgoing_request_cannot_request_pair(client):
     """BE-TR-02: Peer in OUTGOING_REQUEST state cannot request another peer."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b, client.websocket_connect("/ws") as ws_c:
         ws_a.receive_json()  # consume welcome
         welcome_b = ws_b.receive_json()
@@ -58,9 +56,8 @@ def test_be_tr_02_outgoing_request_cannot_request_pair():
         assert "Cannot request pairing while in state" in err["message"]
 
 
-def test_be_tr_03_incoming_request_cannot_request_pair():
+def test_be_tr_03_incoming_request_cannot_request_pair(client):
     """BE-TR-03: Peer in INCOMING_REQUEST state cannot request another peer."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b, client.websocket_connect("/ws") as ws_c:
         ws_a.receive_json()  # consume welcome
         welcome_b = ws_b.receive_json()
@@ -77,9 +74,8 @@ def test_be_tr_03_incoming_request_cannot_request_pair():
         assert err["code"] == ErrorCode.INVALID_STATE
 
 
-def test_be_tr_04_paired_cannot_request_pair():
+def test_be_tr_04_paired_cannot_request_pair(client):
     """BE-TR-04: Peer in PAIRED state cannot request another peer."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b, client.websocket_connect("/ws") as ws_c:
         welcome_a = ws_a.receive_json()
         welcome_b = ws_b.receive_json()
@@ -99,9 +95,8 @@ def test_be_tr_04_paired_cannot_request_pair():
         assert err["code"] == ErrorCode.INVALID_STATE
 
 
-def test_be_tr_05_cannot_request_self():
+def test_be_tr_05_cannot_request_self(client):
     """BE-TR-05: Peer cannot request pairing with themselves."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a:
         welcome_a = ws_a.receive_json()
 
@@ -118,9 +113,8 @@ def test_be_tr_05_cannot_request_self():
         assert err2["code"] == ErrorCode.PEER_UNAVAILABLE
 
 
-def test_be_tr_06_request_offline_target():
+def test_be_tr_06_request_offline_target(client):
     """BE-TR-06: Requesting a non-existent target returns PEER_UNAVAILABLE."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a:
         ws_a.receive_json()
 
@@ -130,9 +124,8 @@ def test_be_tr_06_request_offline_target():
         assert err["code"] == ErrorCode.PEER_UNAVAILABLE
 
 
-def test_be_tr_07_request_busy_target():
+def test_be_tr_07_request_busy_target(client):
     """BE-TR-07: Requesting a target that is already busy returns PEER_UNAVAILABLE."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b, client.websocket_connect("/ws") as ws_c:
         ws_a.receive_json()  # consume welcome
         welcome_b = ws_b.receive_json()
@@ -155,9 +148,8 @@ def test_be_tr_07_request_busy_target():
         assert err_c["code"] == ErrorCode.PEER_UNAVAILABLE
 
 
-def test_be_tr_08_accept_pair_successful_transition():
+def test_be_tr_08_accept_pair_successful_transition(client):
     """BE-TR-08: Target accepts matching initiator, transitions both to PAIRED."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b:
         welcome_a = ws_a.receive_json()
         welcome_b = ws_b.receive_json()
@@ -182,9 +174,8 @@ def test_be_tr_08_accept_pair_successful_transition():
         assert manager.get_by_id(welcome_b["sessionId"]).state == ClientState.PAIRED
 
 
-def test_be_tr_09_accept_pair_wrong_initiator_id():
+def test_be_tr_09_accept_pair_wrong_initiator_id(client):
     """BE-TR-09: Target accepts with a mismatched initiator ID -> INVALID_STATE."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b:
         ws_a.receive_json()  # consume welcome
         welcome_b = ws_b.receive_json()
@@ -199,9 +190,8 @@ def test_be_tr_09_accept_pair_wrong_initiator_id():
         assert err["code"] == ErrorCode.INVALID_STATE
 
 
-def test_be_tr_10_accept_pair_when_not_in_incoming_request():
+def test_be_tr_10_accept_pair_when_not_in_incoming_request(client):
     """BE-TR-10: Accepting pair while in IDLE state -> INVALID_STATE."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws:
         ws.receive_json()
 
@@ -211,9 +201,8 @@ def test_be_tr_10_accept_pair_when_not_in_incoming_request():
         assert err["code"] == ErrorCode.INVALID_STATE
 
 
-def test_be_tr_11_reject_pair_returns_both_to_idle():
+def test_be_tr_11_reject_pair_returns_both_to_idle(client):
     """BE-TR-11: Target rejects request, both return to IDLE."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b:
         welcome_a = ws_a.receive_json()
         welcome_b = ws_b.receive_json()
@@ -231,9 +220,8 @@ def test_be_tr_11_reject_pair_returns_both_to_idle():
         assert manager.get_by_id(welcome_b["sessionId"]).state == ClientState.IDLE
 
 
-def test_be_tr_12_leave_pair_resets_both_to_idle():
+def test_be_tr_12_leave_pair_resets_both_to_idle(client):
     """BE-TR-12: Either peer sends leave_pair, both return to IDLE and partner is notified."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b:
         welcome_a = ws_a.receive_json()
         welcome_b = ws_b.receive_json()
@@ -256,9 +244,8 @@ def test_be_tr_12_leave_pair_resets_both_to_idle():
         assert manager.get_by_id(welcome_b["sessionId"]).state == ClientState.IDLE
 
 
-def test_be_tr_13_leave_pair_when_idle_is_safe_noop():
+def test_be_tr_13_leave_pair_when_idle_is_safe_noop(client):
     """BE-TR-13: Sending leave_pair when in IDLE is a safe no-op."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws:
         welcome = ws.receive_json()
         ws.send_json({"type": "leave_pair"})
@@ -269,9 +256,8 @@ def test_be_tr_13_leave_pair_when_idle_is_safe_noop():
 # 2. Disconnection Cascades (BE-DISC-01 to BE-DISC-04)
 # ==============================================================================
 
-def test_be_disc_01_requester_disconnects_during_outgoing_request():
+def test_be_disc_01_requester_disconnects_during_outgoing_request(client):
     """BE-DISC-01: If requester drops while target has incoming modal, target is reset and notified."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_b:
         welcome_b = ws_b.receive_json()
 
@@ -290,9 +276,8 @@ def test_be_disc_01_requester_disconnects_during_outgoing_request():
         assert manager.get_by_id(welcome_b["sessionId"]).state == ClientState.IDLE
 
 
-def test_be_disc_02_target_disconnects_during_incoming_request():
+def test_be_disc_02_target_disconnects_during_incoming_request(client):
     """BE-DISC-02: If target drops while requester is waiting, requester is reset and notified."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a:
         welcome_a = ws_a.receive_json()
 
@@ -311,9 +296,8 @@ def test_be_disc_02_target_disconnects_during_incoming_request():
         assert manager.get_by_id(welcome_a["sessionId"]).state == ClientState.IDLE
 
 
-def test_be_disc_03_partner_disconnects_during_active_pair():
+def test_be_disc_03_partner_disconnects_during_active_pair(client):
     """BE-DISC-03: When one paired partner drops socket, the surviving peer receives peer_disconnected."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_b:
         welcome_b = ws_b.receive_json()
 
@@ -333,9 +317,8 @@ def test_be_disc_03_partner_disconnects_during_active_pair():
         assert manager.get_by_id(welcome_b["sessionId"]).state == ClientState.IDLE
 
 
-def test_be_disc_04_reconnected_client_gets_unique_session():
+def test_be_disc_04_reconnected_client_gets_unique_session(client):
     """BE-DISC-04: Reconnecting creates an entirely new unique session and display name."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws1:
         w1 = ws1.receive_json()
 
@@ -357,9 +340,8 @@ def test_be_disc_04_reconnected_client_gets_unique_session():
 # 3. Security & Boundary Enforcements (BE-SEC-01 to BE-SEC-05)
 # ==============================================================================
 
-def test_be_sec_01_exact_64kb_payload_accepted():
+def test_be_sec_01_exact_64kb_payload_accepted(client):
     """BE-SEC-01: A valid JSON payload of exactly 64 KB (MAX_MESSAGE_SIZE_BYTES) is accepted."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b:
         welcome_a = ws_a.receive_json()
         welcome_b = ws_b.receive_json()
@@ -385,24 +367,21 @@ def test_be_sec_01_exact_64kb_payload_accepted():
         assert len(sig_b["payload"]["d"]) == needed_filler
 
 
-def test_be_sec_02_payload_exceeding_64kb_rejected():
-    """BE-SEC-02: A payload exceeding 64 KB by even 1 byte is dropped with INVALID_MESSAGE."""
-    client = TestClient(app)
+def test_be_sec_02_payload_exceeding_64kb_closes_with_1009(client):
+    """BE-SEC-02: A payload exceeding 64 KB by even 1 byte closes the connection with 1009."""
     with client.websocket_connect("/ws") as ws:
         ws.receive_json()
 
         oversized_msg = "x" * (MAX_MESSAGE_SIZE_BYTES + 1)
         ws.send_text(oversized_msg)
 
-        err = ws.receive_json()
-        assert err["type"] == "error"
-        assert err["code"] == ErrorCode.INVALID_MESSAGE
-        assert "payload too large" in err["message"].lower()
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 1009
 
 
-def test_be_sec_03_malformed_non_json_string_rejected():
+def test_be_sec_03_malformed_non_json_string_rejected(client):
     """BE-SEC-03: Sending non-JSON raw strings is rejected with INVALID_MESSAGE."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws:
         ws.receive_json()
 
@@ -413,9 +392,8 @@ def test_be_sec_03_malformed_non_json_string_rejected():
         assert "malformed json" in err["message"].lower()
 
 
-def test_be_sec_04_missing_or_unknown_type_field_rejected():
+def test_be_sec_04_missing_or_unknown_type_field_rejected(client):
     """BE-SEC-04: Sending JSON without valid schema is rejected with INVALID_MESSAGE."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws:
         ws.receive_json()
 
@@ -432,9 +410,8 @@ def test_be_sec_04_missing_or_unknown_type_field_rejected():
         assert err2["code"] == ErrorCode.INVALID_MESSAGE
 
 
-def test_be_sec_05_case_insensitive_display_name_lookup():
+def test_be_sec_05_case_insensitive_display_name_lookup(client):
     """BE-SEC-05: Target lookups match regardless of uppercase, lowercase, or mixed casing."""
-    client = TestClient(app)
     with client.websocket_connect("/ws") as ws_a, client.websocket_connect("/ws") as ws_b:
         welcome_a = ws_a.receive_json()
         welcome_b = ws_b.receive_json()

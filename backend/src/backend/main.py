@@ -1,12 +1,16 @@
+import asyncio
 import json
 import logging
 import os
 import uuid
+from collections.abc import Coroutine
+from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
-from backend.manager import ClientSession, ConnectionManager
+from backend import limits
+from backend.manager import ClientSession, CloseRequest, ConnectionManager
 from backend.names import generate_display_name
 from backend.schemas import (
     MAX_MESSAGE_SIZE_BYTES,
@@ -39,19 +43,102 @@ app = FastAPI(title="RialtoSend Signaling Server", version="0.1.0")
 
 manager = ConnectionManager()
 
+# How long a server-initiated close waits for the queued messages to be written.
+CLOSE_FLUSH_TIMEOUT_S = 5.0
+
+# Keeps fire-and-forget tasks referenced until they finish.
+_background_tasks: set[asyncio.Task[None]] = set()
+
+
+def _on_background_done(task: asyncio.Task[None]) -> None:
+    _background_tasks.discard(task)
+    if not task.cancelled() and task.exception():
+        logger.error("Background task failed", exc_info=task.exception())
+
+
+def spawn(coro: Coroutine[Any, Any, None]) -> None:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_on_background_done)
+
 
 @app.get("/health")
 async def health_check():
-    return {
-        "status": "ok",
-        "active_clients": len(manager.sessions),
-    }
+    # No usage figures: they would tell an attacker whether an attack works.
+    return {"status": "ok"}
 
 
-async def send_error(ws: WebSocket, code: ErrorCode, message: str) -> None:
+async def write_loop(session: ClientSession) -> None:
+    """Writes the session's queued messages in order, then closes on a CloseRequest."""
+    try:
+        while True:
+            item = await session.outbox.get()
+            if isinstance(item, CloseRequest):
+                await session.websocket.close(code=item.code)
+                return
+            await session.websocket.send_json(item)
+    except (RuntimeError, OSError, WebSocketDisconnect) as err:
+        logger.info("Stopped writing to session %s: %r", session.session_id, err)
+
+
+async def close_quietly(ws: WebSocket, code: int) -> None:
+    """Closes a socket whose client may not read; gives up after the flush timeout."""
+    try:
+        await asyncio.wait_for(ws.close(code=code), CLOSE_FLUSH_TIMEOUT_S)
+    except (RuntimeError, OSError, TimeoutError) as err:
+        logger.info("Could not close socket cleanly (code %d): %r", code, err)
+
+
+async def close_session(session: ClientSession, code: int) -> None:
+    """Server-initiated close: writes the queued messages first, then closes with `code`."""
+    session.closed = True
+    writer = session.writer_task
+    try:
+        session.outbox.put_nowait(CloseRequest(code))
+    except asyncio.QueueFull:
+        writer = None
+    if writer:
+        try:
+            await asyncio.wait_for(asyncio.shield(writer), CLOSE_FLUSH_TIMEOUT_S)
+            return
+        except TimeoutError:
+            logger.warning("Session %s did not drain its messages before closing", session.session_id)
+    if session.writer_task:
+        session.writer_task.cancel()
+    await close_quietly(session.websocket, code)
+
+
+async def send_to(session: ClientSession, data: dict[str, Any]) -> bool:
+    """Queues a message for a client without waiting for it to be written.
+
+    A client whose queue is full is not reading: it is disconnected like any other
+    dropped client, so it never blocks whoever sends to it.
+    """
+    if session.closed:
+        return False
+    try:
+        session.outbox.put_nowait(data)
+        return True
+    except asyncio.QueueFull:
+        logger.warning(
+            "Session %s has %d unread messages; disconnecting it",
+            session.session_id,
+            limits.OUTBOUND_QUEUE_MAX,
+        )
+        await handle_disconnect(session.session_id)
+        spawn(close_quietly(session.websocket, limits.CLOSE_POLICY_VIOLATION))
+        return False
+
+
+async def send_to_id(session_id: str, data: dict[str, Any]) -> bool:
+    session = manager.get_by_id(session_id)
+    return await send_to(session, data) if session else False
+
+
+async def send_error(session: ClientSession, code: ErrorCode, message: str) -> None:
     logger.warning("Sending error code=%s message=%s", code.value, message)
     err = ErrorMessage(code=code, message=message)
-    await ws.send_json(err.model_dump())
+    await send_to(session, err.model_dump())
 
 
 async def handle_disconnect(session_id: str) -> None:
@@ -59,6 +146,10 @@ async def handle_disconnect(session_id: str) -> None:
     if not session:
         return
 
+    session.closed = True
+    session.cancel_pair_timer()
+    if session.writer_task:
+        session.writer_task.cancel()
     logger.info("Client disconnected: %s (%s)", session.display_name, session.session_id)
 
     # Notify active partner if paired
@@ -68,7 +159,7 @@ async def handle_disconnect(session_id: str) -> None:
             partner.reset()
             logger.info("Notifying partner %s (%s) of disconnection", partner.display_name, partner.session_id)
             disc = PeerDisconnectedMessage(message="Your peer has disconnected")
-            await manager.send_json(partner.session_id, disc.model_dump())
+            await send_to(partner, disc.model_dump())
 
     # Cancel pending request if in negotiation
     elif session.pending_peer_id:
@@ -80,16 +171,41 @@ async def handle_disconnect(session_id: str) -> None:
                 fromSessionId=session.session_id,
                 message="Peer disconnected while request was pending",
             )
-            await manager.send_json(target.session_id, rej.model_dump())
+            await send_to(target, rej.model_dump())
+
+
+async def expire_pair_request(requester_id: str, target_id: str) -> None:
+    requester = manager.get_by_id(requester_id)
+    target = manager.get_by_id(target_id)
+    if (
+        not requester
+        or not target
+        or requester.state != ClientState.OUTGOING_REQUEST
+        or requester.pending_peer_id != target_id
+        or target.state != ClientState.INCOMING_REQUEST
+        or target.pending_peer_id != requester_id
+    ):
+        return
+
+    logger.info("Pairing request %s -> %s expired", requester_id, target_id)
+    requester.reset()
+    target.reset()
+    message = "Pairing request expired without an answer"
+    await send_to(requester, PairRejectedMessage(fromSessionId=target_id, message=message, reason="timeout").model_dump())
+    await send_to(target, PairRejectedMessage(fromSessionId=requester_id, message=message, reason="timeout").model_dump())
 
 
 async def handle_request_pair(session: ClientSession, msg: RequestPairClientMessage) -> None:
-    ws = session.websocket
     logger.info("Pairing requested by %s (%s) -> target: '%s'", session.display_name, session.session_id, msg.target)
+
+    if not session.pair_request_bucket.try_take():
+        logger.warning("Rate-limited pairing request from %s", session.session_id)
+        await send_error(session, ErrorCode.RATE_LIMITED, "Too many pairing requests; wait a minute")
+        return
 
     if session.state != ClientState.IDLE:
         logger.warning("Rejected pairing request from %s: invalid state '%s'", session.session_id, session.state.value)
-        await send_error(ws, ErrorCode.INVALID_STATE, f"Cannot request pairing while in state '{session.state.value}'")
+        await send_error(session, ErrorCode.INVALID_STATE, f"Cannot request pairing while in state '{session.state.value}'")
         return
 
     target_peer = manager.find_peer(msg.target)
@@ -105,34 +221,39 @@ async def handle_request_pair(session: ClientSession, msg: RequestPairClientMess
             target_peer.session_id == session.session_id if target_peer else False,
             target_peer.state.value if target_peer else "none",
         )
-        await send_error(ws, ErrorCode.PEER_UNAVAILABLE, "Peer is offline, busy, or unavailable")
+        await send_error(session, ErrorCode.PEER_UNAVAILABLE, "Peer is offline, busy, or unavailable")
         return
 
     session.set_pending(ClientState.OUTGOING_REQUEST, target_peer.session_id)
     target_peer.set_pending(ClientState.INCOMING_REQUEST, session.session_id)
+    timer = asyncio.get_running_loop().call_later(
+        limits.PAIR_REQUEST_TIMEOUT_S,
+        lambda: spawn(expire_pair_request(session.session_id, target_peer.session_id)),
+    )
+    session.pair_timer = timer
+    target_peer.pair_timer = timer
 
     logger.info("Forwarding incoming_request from %s to %s", session.session_id, target_peer.session_id)
     req_msg = IncomingRequestMessage(
         fromSessionId=session.session_id,
         fromDisplayName=session.display_name,
     )
-    await manager.send_json(target_peer.session_id, req_msg.model_dump())
+    await send_to(target_peer, req_msg.model_dump())
 
 
 async def handle_accept_pair(session: ClientSession, msg: AcceptPairClientMessage) -> None:
-    ws = session.websocket
     logger.info("Accept pair from %s (%s) for initiator %s", session.display_name, session.session_id, msg.fromSessionId)
 
     if session.state != ClientState.INCOMING_REQUEST or session.pending_peer_id != msg.fromSessionId:
         logger.warning("Accept pair rejected: %s state is '%s', pending is '%s'", session.session_id, session.state.value, session.pending_peer_id)
-        await send_error(ws, ErrorCode.INVALID_STATE, "No pending request from this peer to accept")
+        await send_error(session, ErrorCode.INVALID_STATE, "No pending request from this peer to accept")
         return
 
     initiator = manager.get_by_id(msg.fromSessionId)
     if not initiator or initiator.state != ClientState.OUTGOING_REQUEST:
         session.reset()
         logger.warning("Initiator %s not found or not in outgoing_request state", msg.fromSessionId)
-        await send_error(ws, ErrorCode.PEER_UNAVAILABLE, "Peer is offline, busy, or unavailable")
+        await send_error(session, ErrorCode.PEER_UNAVAILABLE, "Peer is offline, busy, or unavailable")
         return
 
     # Pair both peers
@@ -146,7 +267,7 @@ async def handle_accept_pair(session: ClientSession, msg: AcceptPairClientMessag
         peerDisplayName=session.display_name,
         initiator=True,
     )
-    await manager.send_json(initiator.session_id, init_msg.model_dump())
+    await send_to(initiator, init_msg.model_dump())
 
     # Notify target (initiator: False)
     target_msg = PairAcceptedMessage(
@@ -154,16 +275,15 @@ async def handle_accept_pair(session: ClientSession, msg: AcceptPairClientMessag
         peerDisplayName=initiator.display_name,
         initiator=False,
     )
-    await manager.send_json(session.session_id, target_msg.model_dump())
+    await send_to(session, target_msg.model_dump())
 
 
 async def handle_reject_pair(session: ClientSession, msg: RejectPairClientMessage) -> None:
-    ws = session.websocket
     logger.info("Reject pair from %s for initiator %s", session.session_id, msg.fromSessionId)
 
     if session.state != ClientState.INCOMING_REQUEST or session.pending_peer_id != msg.fromSessionId:
         logger.warning("Reject pair invalid state: %s state='%s'", session.session_id, session.state.value)
-        await send_error(ws, ErrorCode.INVALID_STATE, "No pending request from this peer to reject")
+        await send_error(session, ErrorCode.INVALID_STATE, "No pending request from this peer to reject")
         return
 
     initiator = manager.get_by_id(msg.fromSessionId)
@@ -176,14 +296,13 @@ async def handle_reject_pair(session: ClientSession, msg: RejectPairClientMessag
             fromSessionId=session.session_id,
             message="Peer declined the connection request",
         )
-        await manager.send_json(initiator.session_id, rej.model_dump())
+        await send_to(initiator, rej.model_dump())
 
 
 async def handle_signal(session: ClientSession, msg: SignalClientMessage) -> None:
-    ws = session.websocket
     if session.state != ClientState.PAIRED or not session.paired_peer_id:
         logger.warning("Signal '%s' rejected from %s (%s): client is in state '%s', not paired", msg.signalType, session.display_name, session.session_id, session.state.value)
-        await send_error(ws, ErrorCode.NOT_PAIRED, "Attempted to send a WebRTC signal without an active pair")
+        await send_error(session, ErrorCode.NOT_PAIRED, "Attempted to send a WebRTC signal without an active pair")
         return
 
     logger.debug("Relaying signal '%s' from %s (%s) -> partner %s", msg.signalType, session.display_name, session.session_id, session.paired_peer_id)
@@ -192,7 +311,7 @@ async def handle_signal(session: ClientSession, msg: SignalClientMessage) -> Non
         signalType=msg.signalType,
         payload=msg.payload,
     )
-    sent = await manager.send_json(session.paired_peer_id, sig_msg.model_dump())
+    sent = await send_to_id(session.paired_peer_id, sig_msg.model_dump())
     if not sent:
         logger.error("Failed to relay signal '%s' to peer %s (peer socket unreachable)", msg.signalType, session.paired_peer_id)
 
@@ -206,7 +325,7 @@ async def handle_leave_pair(session: ClientSession) -> None:
             partner.reset()
             logger.info("Notifying partner %s (%s) that peer left", partner.display_name, partner.session_id)
             disc = PeerDisconnectedMessage(message="Your peer left the session")
-            await manager.send_json(partner.session_id, disc.model_dump())
+            await send_to(partner, disc.model_dump())
     elif session.pending_peer_id:
         partner = manager.get_by_id(session.pending_peer_id)
         session.reset()
@@ -217,14 +336,30 @@ async def handle_leave_pair(session: ClientSession) -> None:
                 fromSessionId=session.session_id,
                 message="Pairing request was cancelled",
             )
-            await manager.send_json(partner.session_id, rej.model_dump())
+            await send_to(partner, rej.model_dump())
     else:
         session.reset()
+
+
+async def reject_invalid(session: ClientSession, message: str) -> bool:
+    """Replies INVALID_MESSAGE, or closes the session once it sends too many. Returns False when closed."""
+    if not session.invalid_bucket.try_take():
+        logger.warning("Session %s sent too many invalid messages; closing", session.session_id)
+        await close_session(session, limits.CLOSE_POLICY_VIOLATION)
+        return False
+    await send_error(session, ErrorCode.INVALID_MESSAGE, message)
+    return True
 
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
+
+    if len(manager.sessions) >= limits.MAX_SESSIONS:
+        # Accept first: a refused handshake reaches the browser only as code 1006.
+        logger.warning("Session cap of %d reached; refusing a new connection", limits.MAX_SESSIONS)
+        await websocket.close(code=limits.CLOSE_TRY_AGAIN_LATER)
+        return
 
     client_host = websocket.client.host if websocket.client else "unknown"
     client_port = websocket.client.port if websocket.client else "unknown"
@@ -243,6 +378,7 @@ async def websocket_endpoint(websocket: WebSocket):
         websocket=websocket,
     )
     manager.register(session)
+    session.writer_task = asyncio.create_task(write_loop(session))
     logger.info(
         "New WebSocket client connected from %s:%s -> %s (%s) [Total active: %d]",
         client_host,
@@ -254,39 +390,49 @@ async def websocket_endpoint(websocket: WebSocket):
 
     # Send Welcome message
     welcome = WelcomeMessage(sessionId=session_id, displayName=display_name)
-    await websocket.send_json(welcome.model_dump())
+    await send_to(session, welcome.model_dump())
 
     try:
-        while True:
+        while not session.closed:
             text_data = await websocket.receive_text()
+            if session.closed:
+                break
 
-            # Protect server memory from oversized payload DoS
+            # Protect server memory from oversized payload DoS (uvicorn also caps frames at this size)
             payload_bytes = len(text_data.encode("utf-8"))
             if payload_bytes > MAX_MESSAGE_SIZE_BYTES:
                 logger.warning(
-                    "Oversized message (%d bytes) received from session %s. Exceeds limit of %d bytes.",
+                    "Oversized message (%d bytes) received from session %s. Exceeds limit of %d bytes; closing.",
                     payload_bytes,
                     session_id,
                     MAX_MESSAGE_SIZE_BYTES,
                 )
-                await send_error(websocket, ErrorCode.INVALID_MESSAGE, "Message payload too large")
-                continue
+                await close_session(session, limits.CLOSE_MESSAGE_TOO_BIG)
+                break
+
+            if not session.message_bucket.try_take():
+                logger.warning("Session %s exceeded the message rate limit; closing", session_id)
+                await close_session(session, limits.CLOSE_POLICY_VIOLATION)
+                break
 
             try:
                 raw_data = json.loads(text_data)
-                if not isinstance(raw_data, dict):
-                    await send_error(websocket, ErrorCode.INVALID_MESSAGE, "Expected JSON object")
-                    continue
             except (ValueError, json.JSONDecodeError):
                 logger.warning("Received invalid non-JSON payload from session %s", session_id)
-                await send_error(websocket, ErrorCode.INVALID_MESSAGE, "Malformed JSON message")
+                if not await reject_invalid(session, "Malformed JSON message"):
+                    break
+                continue
+            if not isinstance(raw_data, dict):
+                if not await reject_invalid(session, "Expected JSON object"):
+                    break
                 continue
 
             try:
                 message = client_message_adapter.validate_python(raw_data)
             except ValidationError as val_err:
-                logger.warning("Invalid message schema received from %s: %s", session_id, val_err.errors())
-                await send_error(websocket, ErrorCode.INVALID_MESSAGE, "Invalid message schema or unknown type")
+                logger.warning("Invalid message schema received from %s: %s", session_id, val_err.errors(include_input=False))
+                if not await reject_invalid(session, "Invalid message schema or unknown type"):
+                    break
                 continue
 
             match message:
@@ -302,9 +448,10 @@ async def websocket_endpoint(websocket: WebSocket):
                     await handle_leave_pair(session)
 
     except WebSocketDisconnect:
-        await handle_disconnect(session_id)
+        pass
     except Exception:
         logger.exception("Unexpected error in websocket handler for session %s", session_id)
+    finally:
         try:
             await handle_disconnect(session_id)
         except Exception:
@@ -318,6 +465,8 @@ def main():
         host="0.0.0.0",
         port=int(os.environ.get("PORT", "8000")),
         reload=os.environ.get("RELOAD", "").lower() in ("1", "true"),
+        # Frames over this size are dropped before they are buffered (keep in sync with the Dockerfile)
+        ws_max_size=MAX_MESSAGE_SIZE_BYTES,
     )
 
 

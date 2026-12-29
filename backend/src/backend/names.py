@@ -1,4 +1,4 @@
-import random
+import secrets
 
 ADJECTIVES = [
     "Red", "Blue", "Green", "Golden", "Silver", "Bright", "Cosmic", "Silent",
@@ -14,8 +14,9 @@ NOUNS = [
 
 
 def generate_display_name() -> str:
-    adj = random.choice(ADJECTIVES)
-    noun = random.choice(NOUNS)
-    tag = random.randint(1000, 9999)
-    return f"{adj} {noun}#{tag}"
+    """`Adjective Noun#NNNNNN` from a CSPRNG, so aliases cannot be predicted."""
+    adj = secrets.choice(ADJECTIVES)
+    noun = secrets.choice(NOUNS)
+    tag = secrets.randbelow(10**6)
+    return f"{adj} {noun}#{tag:06d}"
 

@@ -53,7 +53,7 @@ Verification after the fixes:
 | B8 | Low | "Available storage" showed the origin quota, not free disk space. | Fixed: removed. |
 | B9 | Low | The drag highlight flickered over child elements. | Fixed. |
 | B10 | High | A storage failure on completion still acknowledged `ok`. A chunk write failure never told the sender. A drain timeout was only logged. | Fixed: each case fails the file and notifies the peer. |
-| B11 | — | Pairing requests do not time out on the server, and memory mode can exhaust the tab on very large files. | Open. The requester can now cancel a pending request from the UI. |
+| B11 | — | Pairing requests do not time out on the server, and memory mode can exhaust the tab on very large files. | Partly fixed: pending requests expire after 60 s (SEC5). Memory mode is still open. |
 | B12 | High | The sender always sent `senderName: 'You'`, so the receiver read "You wants to send you…". | Fixed. |
 | B13 | Med | After a failure mid-batch, the remaining files stayed pending forever. | Fixed: a failure ends the batch on both sides. |
 | B14 | Med | File IDs were built from name and size, so sending the same file twice overwrote the first entry. | Fixed: IDs are now `offerId:index`. |
@@ -87,7 +87,7 @@ Verification after the fixes:
 | O6 | Low | The `uv` image was not pinned. | Fixed: pinned to 0.12.13. |
 | O7 | Low | The self-signed certificate was baked into the image at build time. | Fixed: nginx generates a self-signed fallback at startup (never in the image), and in production a certbot container obtains and renews a Let's Encrypt certificate that nginx reloads automatically. nginx also sends the security headers (CSP, nosniff). Caddy was used for a while and replaced by nginx, the more widely used reverse proxy. |
 | O11 | Med | There was no CI or automated deployment. | Fixed: a GitHub Actions pipeline (lint, tests, build, no-TURN check, then ECR images pushed with GitHub OIDC credentials, an SSM deploy to EC2 without SSH, and a smoke test) plus Dependabot. |
-| O8 | Low | `request_pair` has no rate limit. | Open. |
+| O8 | Low | `request_pair` has no rate limit. | Fixed: see SEC3. |
 | O9 | Low | The favicon returned 404. | Fixed. |
 | O10 | Low | `index.html` was cached together with the hashed assets. | Fixed: `index.html` is served `no-cache` and assets are immutable. |
 
@@ -117,3 +117,34 @@ The plan from the first audit was applied:
 - Replaced false claims ("No size limits", "resumable", "0 RAM", "folder") with accurate storage notes.
 
 Kept on purpose: status dots and icons that are bound to real state, and spinners that show real pending work.
+
+## 8. Security audit: DoS, rate limiting and timeouts (2026-12-29)
+
+Code review of the backend, nginx, compose files, CI and IAM, plus a read-only review of the live AWS account in `eu-north-1` (items SEC17-SEC22). File bytes never reach the server, so the exposure is availability and unwanted pairing prompts.
+
+| # | Sev | Item | Status |
+|---|-----|------|--------|
+| SEC1 | High | No connection limit per IP or in total. Each WebSocket creates an in-memory session and nginx has no `limit_conn`. With the default 1024 `worker_connections` per worker and two connections per proxied WebSocket, about 1,000 sockets from one machine stop nginx from accepting more. | Fixed: nginx allows 10 concurrent sockets and 30 handshakes per minute per IP, nginx holds 8192 connections per worker, and the backend caps sessions at 2000 (close 1013). |
+| SEC2 | High | The `/ws` handshake does not check `Origin` (cross-site WebSocket hijacking). Any website can open sockets from its visitors' browsers, which turns them into a distributed source for SEC1 and lets it hold aliases. | Fixed: nginx refuses a `/ws` handshake whose `Origin` is not `https://$host` with 403. |
+| SEC3 | High | No per-connection message rate limit for `request_pair`, `signal` or invalid messages. Each invalid message gets a reply and a log line that includes the input. On a `t3.micro` with Standard credits the CPU drops to its 10% baseline under load. | Fixed: per-connection token buckets (30 messages/s with a burst of 100, 1 invalid message/s with a burst of 10) close with 1008, `request_pair` is limited to 5 per minute (`RATE_LIMITED`), and rejected messages are logged without their content. Supersedes O8. |
+| SEC4 | High | Aliases are guessable: about 5.2 million combinations from `random` (not a CSPRNG). Without a rate limit the whole space can be scanned in about 1.5 h at 1,000 messages/s, and each hit opens a pairing prompt for a real person. | Fixed: aliases have six digits from `secrets` (`Adjective Noun#NNNNNN`), on top of the `request_pair` rate limit. |
+| SEC5 | Med | A pending pairing request never expires (see B11). An attacker can keep a victim in `incoming_request`, or re-request after each rejection, and the victim shows as busy to everyone else. | Fixed: a pending request expires after 60 s, and both sides get `pair_rejected` with `reason: "timeout"`. |
+| SEC6 | Med | The 64 KB limit runs after the whole message is received. Uvicorn accepts frames up to 16 MiB by default (`ws_max_size`) and buffers them first; a few dozen in parallel exhaust the 1 GiB instance. | Fixed: uvicorn runs with `--ws-max-size 65536`, and the server closes with 1009 on a larger message. |
+| SEC7 | Med | Containers have no `mem_limit` or `pids_limit`, and the backend runs as root. A backend OOM can take down the whole host instead of restarting one container. | Fixed: memory and process limits, `cap_drop: [ALL]`, `no-new-privileges` and read-only root filesystems in both compose files, and the backend runs as user 10001. |
+| SEC8 | Med | No layer 7 protection in front of the origin: DNS is "DNS only" and the Elastic IP is public. AWS Shield Standard covers layers 3 and 4 only. | Deferred (2026-12-29): the Cloudflare proxy adds too much complexity for now. Rely on the nginx and backend limits (SEC1-SEC6). Revisit if an attack happens: Cloudflare proxy with the security group restricted to Cloudflare ranges, or CloudFront with AWS WAF. |
+| SEC9 | Med | No `Strict-Transport-Security` header, so a first visit over `http://` can be downgraded (SSL stripping). | Fixed: `Strict-Transport-Security: max-age=300`. Raising it to a year is in BACKLOG.md. |
+| SEC10 | Med | No CloudWatch alarms (CPU, CPU credits, status checks) and no budget alert. An attack is noticed only through users, and EC2 egress is billed. | Open. |
+| SEC11 | Low | Uvicorn ignores `X-Forwarded-For` from the nginx container (`forwarded_allow_ips` defaults to `127.0.0.1`), so the backend sees every client as nginx. Per-IP limits must live in nginx, or `FORWARDED_ALLOW_IPS` must be set. | Fixed by design: every per-IP limit lives in nginx. The backend does not need the client IP. |
+| SEC12 | Low | `/health` returns `active_clients` without a rate limit: it leaks usage and lets an attacker measure the effect of an attack. | Fixed: `/health` returns only `{"status": "ok"}` and is limited to 1 request/s per IP (burst 5). |
+| SEC13 | Low | Control messages from the peer are cast (`as ControlMessage`) without runtime validation. A malicious peer can send an offer with a huge file list or names and freeze the receiver's tab. Pairing is consensual, which limits the risk. | Fixed: control messages are checked against their shape, and offers outside the limits (1-10000 files, names up to 1024 characters, consistent sizes) are rejected with `invalid_offer`. |
+| SEC14 | Low | `send_json` to the partner is awaited inside the sender's loop, so a peer that stops reading blocks whoever writes to it. | Fixed: each session has a 256-message outbound queue with its own writer, and a client that fills it is disconnected with 1008. |
+| SEC15 | Low | Four third-party STUN servers (including `openrelay.metered.ca`) see each user's public IP. Inherent to STUN; no TURN is used. | Won't fix: needed for direct P2P. Revisit if a self-hosted STUN server is added. |
+| SEC16 | — | Critical CVEs in the base images and pending Dependabot pull requests. Still present in the `sha-5305cac` images: backend 2 critical and 5 high (`perl`, `util-linux`), frontend 1 critical and 5 high (`zlib`, `busybox`). | Open: already tracked in BACKLOG.md. |
+| SEC17 | Med | No CloudTrail trail. Only the default 90-day event history exists: nothing is kept longer and nothing alerts on sensitive API calls. | Open. |
+| SEC18 | Med | No budget or credit alert. The account is on the free plan (USD 118 of credits left, plan ends 2027-06-24). A traffic spike that burns the credits would stop the project, and nobody would be warned. | Open. Same fix as SEC10. |
+| SEC19 | Low | Account-level SEC3 Block Public Access is not set and EBS snapshot public access is `unblocked`. There are no buckets or snapshots today, so nothing is exposed. | Open: both are free account-wide defaults. |
+| SEC20 | Low | No VPC flow logs, so there is no network record of an attack. | Won't fix for now: cost on a single small instance. Enable during an incident. |
+| SEC21 | — | GuardDuty, Inspector, Security Hub, Shield Advanced and IAM Access Analyzer are denied by the free plan's service control policy. | Not available on this plan. ECR basic scan on push covers image CVEs. |
+| SEC22 | — | CloudTrail, last 30 days: every `AssumeRoleWithWebIdentity` came from this repository's `production` subject. The 24 `AccessDenied` events all date from 2026-12-24, before the OIDC subject fix (commit 812a378). There were no console logins, IAM user or key creations, or policy changes. | No action: no sign of misuse. |
+
+Already in good shape (code and live account): the security group opens only TCP 80 and 443, there are no IAM users or access keys, the instance has termination protection and an encrypted EBS volume, the SSM agent is online, GitHub OIDC with no stored secrets, least-privilege IAM, IMDSv2 with hop limit 1, no SSH port, a strict CSP, TLS 1.2+, Docker log rotation, and `uuid4` session IDs that grant no access by themselves.

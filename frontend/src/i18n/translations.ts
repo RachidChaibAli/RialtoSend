@@ -110,6 +110,11 @@ export interface AppTranslations {
     readonly exportFailed: string;
     readonly diskFull: string;
     readonly peerDiskFull: string;
+    readonly rateLimited: string;
+    readonly serverBusy: string;
+    readonly requestTimedOut: string;
+    readonly invalidOffer: string;
+    readonly tooManyFiles: string;
   };
 }
 
@@ -135,7 +140,7 @@ export const translations: Record<Language, AppTranslations> = {
     connect: {
       title: 'Conectar con otro dispositivo',
       inputLabel: 'Alias del otro dispositivo',
-      inputPlaceholder: 'Red Strawberry#2233',
+      inputPlaceholder: 'Red Strawberry#022331',
       submitButton: 'Conectar',
       waitingResponse: 'Esperando respuesta…',
       cancelRequest: 'Cancelar',
@@ -209,6 +214,11 @@ export const translations: Record<Language, AppTranslations> = {
       exportFailed: 'No se pudo guardar donde elegiste, así que se ha descargado.',
       diskFull: 'No queda espacio en el disco. Libera espacio y pide que te lo vuelvan a enviar.',
       peerDiskFull: 'El otro dispositivo se ha quedado sin espacio.',
+      rateLimited: 'Demasiadas solicitudes seguidas. Espera un minuto y vuelve a intentarlo.',
+      serverBusy: 'El servidor está lleno ahora mismo. Se reintentará automáticamente.',
+      requestTimedOut: 'La solicitud caducó sin respuesta.',
+      invalidOffer: 'El envío no es válido y se ha rechazado.',
+      tooManyFiles: 'Puedes enviar hasta 10 000 archivos a la vez.',
     },
   },
   en: {
@@ -232,7 +242,7 @@ export const translations: Record<Language, AppTranslations> = {
     connect: {
       title: 'Connect to another device',
       inputLabel: "Other device's alias",
-      inputPlaceholder: 'Red Strawberry#2233',
+      inputPlaceholder: 'Red Strawberry#022331',
       submitButton: 'Connect',
       waitingResponse: 'Waiting for response…',
       cancelRequest: 'Cancel',
@@ -306,6 +316,11 @@ export const translations: Record<Language, AppTranslations> = {
       exportFailed: 'Could not save where you chose, so the file was downloaded instead.',
       diskFull: 'The disk is full. Free up space and ask for the files again.',
       peerDiskFull: 'The other device ran out of space.',
+      rateLimited: 'Too many requests in a row. Wait a minute and try again.',
+      serverBusy: 'The server is full right now. It will retry automatically.',
+      requestTimedOut: 'The request expired without an answer.',
+      invalidOffer: 'The transfer was invalid and was rejected.',
+      tooManyFiles: 'You can send up to 10,000 files at a time.',
     },
   },
 };

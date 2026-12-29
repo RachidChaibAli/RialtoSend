@@ -6,6 +6,7 @@ import { useTransferStore } from '../../stores/useTransferStore';
 import { useI18n } from '../../i18n/I18nContext';
 import { format } from '../../i18n/translations';
 import { cn } from '../../utils/cn';
+import { MAX_FILES_PER_OFFER } from '../../services/controlMessage';
 
 function fileKey(file: File): string {
   return `${file.name}-${file.size}-${file.lastModified}`;
@@ -17,15 +18,19 @@ export function FileDropzone() {
   const displayName = useConnectionStore((s) => s.displayName);
   const sendOffer = useTransferStore((s) => s.sendOffer);
   const isSending = useTransferStore((s) => s.isSending);
+  const notice = useTransferStore((s) => s.notice);
+  const clearNotice = useTransferStore((s) => s.clearNotice);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const { t } = useI18n();
 
   const canSelect = pairState === 'paired';
-  const canSend = canSelect && webrtcState === 'connected' && !isSending;
+  const tooManyFiles = selectedFiles.length > MAX_FILES_PER_OFFER;
+  const canSend = canSelect && webrtcState === 'connected' && !isSending && !tooManyFiles;
 
   const addFiles = (newFiles: File[]) => {
+    clearNotice();
     setSelectedFiles((prev) => {
       const existing = new Set(prev.map(fileKey));
       return [...prev, ...newFiles.filter((f) => !existing.has(fileKey(f)))];
@@ -108,6 +113,12 @@ export function FileDropzone() {
         ) : null}
       </div>
 
+      {notice ? (
+        <p role="alert" className="text-xs text-red-300">
+          {t.errors[notice]}
+        </p>
+      ) : null}
+
       {selectedFiles.length > 0 ? (
         <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/50 p-4">
           <div className="flex items-center justify-between text-xs">
@@ -144,7 +155,12 @@ export function FileDropzone() {
             ))}
           </ul>
 
-          <div className="flex justify-end pt-2">
+          <div className="flex items-center justify-end gap-3 pt-2">
+            {tooManyFiles ? (
+              <p role="alert" className="text-xs text-red-300">
+                {t.errors.tooManyFiles}
+              </p>
+            ) : null}
             <button
               type="button"
               onClick={handleSend}

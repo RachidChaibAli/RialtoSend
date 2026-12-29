@@ -117,6 +117,31 @@ curl -k https://localhost/health
 
 Locally there is no certbot: nginx serves a self-signed certificate generated when the container starts, so the browser shows a warning that has to be accepted once. Debug logging in the browser: run `localStorage.setItem('p2p_debug', '1')` and reload.
 
+## Abuse limits
+
+nginx enforces the per-IP limits; the backend enforces the per-connection ones. Every refusal is logged.
+
+| Limit | Value | Where |
+|---|---|---|
+| `/ws` handshake `Origin` | must be `https://<host>`, else 403 | `frontend/nginx/default.conf` |
+| Concurrent `/ws` sockets per IP | 10, else 429 | `default.conf` (`ws_conn`) |
+| New `/ws` handshakes per IP | 30/min, burst 20, else 429 | `default.conf` (`ws_handshake`) |
+| Other requests per IP | 20/s, burst 50, else 429 | `default.conf` (`general`) |
+| `/health` per IP | 1/s, burst 5, else 429 | `default.conf` (`health`) |
+| Slow clients | 10 s for headers and between body reads; bodies up to 16 KiB | `default.conf` |
+| nginx connections | 8192 per worker | `frontend/nginx/nginx.conf` |
+| Sessions | 2000, then close 1013 | `backend/src/backend/limits.py` |
+| Messages per connection | 30/s, burst 100, then close 1008 | `limits.py` |
+| Invalid messages per connection | 1/s, burst 10, then close 1008 | `limits.py` |
+| `request_pair` per connection | 5/min, then `RATE_LIMITED` | `limits.py` |
+| Pending pairing request | expires after 60 s | `limits.py` |
+| Unread messages for one client | 256, then close 1008 | `limits.py` |
+| Message size | 64 KiB, then close 1009 | `backend/Dockerfile` (`--ws-max-size`) and `schemas.py` |
+
+- **Finding refusals:** `docker compose logs frontend | grep ' 429 '` shows per-IP refusals. The backend logs a warning for every connection it closes for abuse.
+- **Carrier-grade NAT:** mobile carriers and some ISPs put many users behind one public IP, and those users share the per-IP limits. If real users get 429s, raise `limit_conn ws_conn` and the bursts before anything else.
+- **Containers:** every service has a memory and process limit, and drops all Linux capabilities except what nginx needs to bind 80/443 and switch user. The backend and nginx run with read-only root filesystems (tmpfs for the paths they write), and the backend runs as user 10001. When the backend reaches its memory limit, Docker restarts it instead of the whole instance stalling.
+
 ## Configuration reference
 
 | Variable | Default | Used by | Purpose |

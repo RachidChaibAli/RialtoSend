@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { MAX_FILES_PER_OFFER } from '../src/services/controlMessage';
 import { createFakeOpfs } from './mocks/opfs.mock';
 import type { TransferOfferPayload } from '../src/types/transfer.types';
 
@@ -768,6 +769,50 @@ describe('TransferStore protocol and private storage (FE-TRF-OPFS)', () => {
     expect(sendChunkSpy).not.toHaveBeenCalled();
     expect(sendControlSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'transfer_cancel', offerId }));
     expect(useTransferStore.getState().transfers[`${offerId}:0`].status).toBe('failed');
+    expect(useTransferStore.getState().isSending).toBe(false);
+  });
+
+  it('FE-TRF-34: an offer with too many files is rejected without a prompt and shows invalidOffer', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    const files = Array.from({ length: MAX_FILES_PER_OFFER + 1 }, (_, i) => meta(`m${i}`, `f${i}.bin`, 1));
+
+    await control({ type: 'file_offer', offer: offerOf('offer-big', files) });
+
+    expect(useTransferStore.getState().pendingOffer).toBeNull();
+    expect(sendControlSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'file_reject', offerId: 'offer-big', code: 'invalid_offer' }));
+    expect(useTransferStore.getState().notice).toBe('invalidOffer');
+    expect(Object.keys(useTransferStore.getState().transfers)).toHaveLength(0);
+  });
+
+  it('FE-TRF-35: an offer whose total differs from its sizes is rejected', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+
+    await control({ type: 'file_offer', offer: { ...offerOf('offer-sum', [meta('s1', 's.bin', 10)]), totalBytes: 11 } });
+
+    expect(useTransferStore.getState().pendingOffer).toBeNull();
+    expect(sendControlSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'file_reject', offerId: 'offer-sum', code: 'invalid_offer' }));
+  });
+
+  it('FE-TRF-36: the sender shows invalidOffer when the receiver rejects the offer as invalid', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    await useTransferStore.getState().sendOffer([new File(['abc'], 'a.txt')]);
+    const offerId = (sendControlSpy.mock.calls[0][0] as { offer: TransferOfferPayload }).offer.offerId;
+
+    await control({ type: 'file_reject', offerId, reason: 'Offer outside the offer limits', code: 'invalid_offer' });
+
+    const transfer = useTransferStore.getState().transfers[`${offerId}:0`];
+    expect(transfer.status).toBe('failed');
+    expect(transfer.errorKey).toBe('invalidOffer');
+  });
+
+  it('FE-TRF-37: the sender refuses a selection over the file limit and sends nothing', async () => {
+    const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
+    const files = Array.from({ length: MAX_FILES_PER_OFFER + 1 }, (_, i) => new File(['x'], `f${i}.txt`));
+
+    await useTransferStore.getState().sendOffer(files);
+
+    expect(sendControlSpy).not.toHaveBeenCalled();
+    expect(useTransferStore.getState().notice).toBe('tooManyFiles');
     expect(useTransferStore.getState().isSending).toBe(false);
   });
 });

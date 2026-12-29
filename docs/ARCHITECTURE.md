@@ -33,7 +33,7 @@ This document details the architectural design, communication boundaries, and li
 ### Components
 1. **Frontend (Browser Client):**
    - Connects to the backend via WebSocket upon loading.
-   - Displays assigned human-readable alias (e.g., `Red Strawberry#2233`).
+   - Displays assigned human-readable alias (e.g., `Red Strawberry#022331`).
    - Handles pairing user interaction (send request, accept/reject modal).
    - Establishes `RTCPeerConnection` and opens `RTCDataChannel`.
    - Transfers files chunk-by-chunk directly peer-to-peer (zero file data hits the backend).
@@ -57,8 +57,8 @@ flowchart TD
     Idle -->|Send 'request_pair'| Outgoing["outgoing_request<br>(Waiting for target)"]
     Idle -->|Receive 'incoming_request'| Incoming["incoming_request<br>(Decision modal)"]
     
-    Outgoing -->|Target rejects / requester cancels| Idle
-    Incoming -->|Reject / requester leaves| Idle
+    Outgoing -->|Target rejects / requester cancels / 60 s timeout| Idle
+    Incoming -->|Reject / requester leaves / 60 s timeout| Idle
     
     Outgoing -->|Target Accepts| Paired["paired<br>(Signaling Active)"]
     Incoming -->|Accept| Paired
@@ -73,7 +73,7 @@ flowchart TD
 
 ### State Descriptions:
 - **`idle`**: The client is online, waiting to pair or receive a request.
-- **`outgoing_request`**: The client has sent a pairing request to another peer and is waiting for their decision.
+- **`outgoing_request`**: The client has sent a pairing request to another peer and is waiting for their decision. The request expires after 60 seconds without an answer.
 - **`incoming_request`**: The client has an incoming request and must accept or reject.
 - **`paired`**: The two peers are mutually associated and can exchange WebRTC signaling messages (`offer`, `answer`, `ice-candidate`).
 
@@ -90,16 +90,16 @@ sequenceDiagram
 
     Note over Alice,Bob: 1. Connection & Presence
     Alice->>S: Connect WebSocket
-    S-->>Alice: welcome { "sessionId": "c3d4e5f6-7a8b-4c0d-9e1f-2a3b4c5d6e7f", "displayName": "Red Strawberry#2233" }
+    S-->>Alice: welcome { "sessionId": "c3d4e5f6-7a8b-4c0d-9e1f-2a3b4c5d6e7f", "displayName": "Red Strawberry#022331" }
     Bob->>S: Connect WebSocket
-    S-->>Bob: welcome { "sessionId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", "displayName": "Blue Mango#7741" }
+    S-->>Bob: welcome { "sessionId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", "displayName": "Blue Mango#774105" }
 
     Note over Alice,Bob: 2. Pairing Negotiation
-    Alice->>S: request_pair { "target": "Blue Mango#7741" }
-    S-->>Bob: incoming_request { "fromSessionId": "c3d4e5f6-7a8b-4c0d-9e1f-2a3b4c5d6e7f", "fromDisplayName": "Red Strawberry#2233" }
+    Alice->>S: request_pair { "target": "Blue Mango#774105" }
+    S-->>Bob: incoming_request { "fromSessionId": "c3d4e5f6-7a8b-4c0d-9e1f-2a3b4c5d6e7f", "fromDisplayName": "Red Strawberry#022331" }
     Bob->>S: accept_pair { "fromSessionId": "c3d4e5f6-7a8b-4c0d-9e1f-2a3b4c5d6e7f" }
-    S-->>Alice: pair_accepted { "peerId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", "peerDisplayName": "Blue Mango#7741", "initiator": true }
-    S-->>Bob: pair_accepted { "peerId": "c3d4e5f6-7a8b-4c0d-9e1f-2a3b4c5d6e7f", "peerDisplayName": "Red Strawberry#2233", "initiator": false }
+    S-->>Alice: pair_accepted { "peerId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", "peerDisplayName": "Blue Mango#774105", "initiator": true }
+    S-->>Bob: pair_accepted { "peerId": "c3d4e5f6-7a8b-4c0d-9e1f-2a3b4c5d6e7f", "peerDisplayName": "Red Strawberry#022331", "initiator": false }
 
     Note over Alice,Bob: 3. WebRTC Signaling (Relayed by Backend)
     Alice->>S: signal { "signalType": "offer", "payload": "SDP_OFFER" }

@@ -17,6 +17,14 @@ const SERVER_ERROR_KEYS: Record<ErrorCode, ConnectionErrorKey> = {
   INVALID_STATE: 'invalidState',
   NOT_PAIRED: 'notPaired',
   INVALID_MESSAGE: 'invalidMessage',
+  RATE_LIMITED: 'rateLimited',
+};
+
+/** Close codes the server uses on purpose (see docs/WEBSOCKET_PROTOCOL.md); others need no message. */
+const CLOSE_CODE_ERROR_KEYS: Partial<Record<number, ConnectionErrorKey>> = {
+  1008: 'rateLimited',
+  1009: 'invalidMessage',
+  1013: 'serverBusy',
 };
 
 interface ConnectionStore {
@@ -87,13 +95,23 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
         dropPair(error);
       };
 
+      // Set by the close event, which arrives just before the `disconnected` status.
+      let closeError: ConnectionErrorKey | null = null;
+      const unsubClose = signalingService.onClose((code) => {
+        closeError = CLOSE_CODE_ERROR_KEYS[code] ?? null;
+        if (closeError) logger.warn(`[Connection] Server closed the connection with code ${code}`);
+      });
+
       const unsubStatus = signalingService.onStatusChange((state) => {
         set({ connectionState: state });
         if (state === 'disconnected') {
           // The server drops our session with the socket; local pair state is stale.
           clearGraceTimer();
-          dropPair(null);
+          dropPair(closeError);
+          closeError = null;
           set({ sessionId: null, displayName: null });
+        } else if (state === 'connected' && get().error === 'serverBusy') {
+          set({ error: null });
         }
       });
 
@@ -130,11 +148,13 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
 
           case 'pair_rejected': {
             // Requester: the target declined. Target: the requester cancelled or left.
+            // Either side: the request expired without an answer.
             const wasRequester = get().pairState === 'outgoing_request';
+            const rejectedError = wasRequester ? 'peerDeclined' : 'requestCancelled';
             set({
               pairState: 'idle',
               incomingRequest: null,
-              error: wasRequester ? 'peerDeclined' : 'requestCancelled',
+              error: msg.reason === 'timeout' ? 'requestTimedOut' : rejectedError,
             });
             break;
           }
@@ -193,6 +213,7 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
 
       return () => {
         clearGraceTimer();
+        unsubClose();
         unsubStatus();
         unsubMsg();
         unsubWebrtcError();

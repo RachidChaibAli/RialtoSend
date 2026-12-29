@@ -16,6 +16,7 @@ class ErrorCode(str, Enum):
     INVALID_STATE = "INVALID_STATE"
     NOT_PAIRED = "NOT_PAIRED"
     INVALID_MESSAGE = "INVALID_MESSAGE"
+    RATE_LIMITED = "RATE_LIMITED"
 
 
 # --- Server-to-Client Messages ---
@@ -43,6 +44,8 @@ class PairRejectedMessage(BaseModel):
     type: Literal["pair_rejected"] = "pair_rejected"
     fromSessionId: str
     message: str = "Peer declined the connection request"
+    # Set when the request expired without an answer; null otherwise.
+    reason: Literal["timeout"] | None = None
 
 
 # Maximum allowed raw WebSocket text message size (64 KB) - prevents memory exhaustion DoS

@@ -6,6 +6,13 @@ Pending work, not yet specified. Start each item with an OpenSpec change. See [A
 - **A short network drop ends the whole transfer.** A brief Wi-Fi interruption should not abort the batch. At minimum, survive a short drop (the 6 s `disconnected` grace period and ICE restart); ideally resume from the last received byte. Related: losing the signaling WebSocket ends the pair, and the alias changes on reconnection (both below).
 - **Widen the transfer over several channels.** Plan sending over several data channels at once (the chunk header already carries file index and offset, so chunks can arrive in any order and be written at their offset). Channels of one `RTCPeerConnection` share a single SCTP association and its congestion control, so they mainly help when one channel's buffer limit is the cap; several peer connections give independent associations. Measure first (RTT, the 512 KB / 256 KB buffered-amount thresholds, chunk size) to see whether one channel is the cap.
 
+## Security hardening (audit 2026-12-29, AUDIT.md section 8)
+- Raise HSTS from `max-age=300` to a year (`31536000`) after a week in production, and decide on `includeSubDomains` and `preload`. (SEC9)
+- CloudWatch alarms on CPU, CPU credit balance and status checks, plus a budget alert on credit use. (SEC10, SEC18)
+- A CloudTrail trail for management events, delivered to S3 with log file validation. (SEC17)
+- Turn on account-level S3 Block Public Access and block public EBS snapshots. (SEC19)
+- Deferred: layer 7 DDoS protection in front of the instance (Cloudflare proxy or CloudFront with AWS WAF). Too complex for now; revisit after an attack. (SEC8)
+
 ## Deployment follow-ups
 - ECR scan of the first images: backend (Debian 13) has 2 critical (`perl`) and 5 high (`util-linux`); frontend (Alpine) has 1 critical (`zlib`) and 5 high (`busybox`). Update the base images and rebuild.
 - Review the 11 open Dependabot pull requests. The vite 8 and vitest 5 majors fail CI; consider a monthly schedule and grouping majors.
@@ -19,12 +26,10 @@ Pending work, not yet specified. Start each item with an OpenSpec change. See [A
 - The time remaining changes too fast to read. It is recomputed from the average speed on every UI update (every 250 ms, `UI_UPDATE_INTERVAL_MS`). Smooth the speed (for example an exponential moving average) and refresh the shown value about once a second, rounding long times ("about 2 min").
 - Move the module-level transfer state in `useTransferStore.ts` into a session controller.
 - Without OPFS (some private modes), large files can exhaust the tab (about 1.5-2 GB). Building the `Blob` on completion copies the chunks, so the peak is about twice the file size. The offer prompt warns above 1 GiB.
-- Pairing requests never time out on the server (the requester can cancel from the UI).
 - Receiving has no backpressure: the data channel keeps delivering whatever the disk does, so a slow disk grows memory. Needs receiver-to-sender flow control (for example a periodic ack every N MB that the sender waits for).
 - A transfer that fails before its export leaves the empty destination file created by the save dialog (and possibly a Chrome `.crswap` file if the tab dies during the export copy).
 - Losing the signaling WebSocket ends the pair, even when the direct WebRTC transfer is still healthy.
 - The server assigns a new alias on every reconnection; a peer must re-enter it after a network drop.
-- Rate-limit `request_pair` per connection (aliases can be guessed to spam prompts).
 
 ## Testing
 - Missing store tests: read-ahead.

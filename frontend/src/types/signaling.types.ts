@@ -16,7 +16,7 @@ export type SignalBody =
   | { signalType: 'offer' | 'answer'; payload: RTCSessionDescriptionInit }
   | { signalType: 'ice-candidate'; payload: RTCIceCandidateInit };
 
-export type ErrorCode = 'PEER_UNAVAILABLE' | 'INVALID_STATE' | 'NOT_PAIRED' | 'INVALID_MESSAGE';
+export type ErrorCode = 'PEER_UNAVAILABLE' | 'INVALID_STATE' | 'NOT_PAIRED' | 'INVALID_MESSAGE' | 'RATE_LIMITED';
 
 export interface WelcomeServerMessage {
   type: 'welcome';
@@ -41,6 +41,8 @@ export interface PairRejectedServerMessage {
   type: 'pair_rejected';
   fromSessionId: string;
   message: string;
+  /** `timeout` when the request expired without an answer; null or missing otherwise. */
+  reason?: 'timeout' | null;
 }
 
 export type SignalServerMessage = {

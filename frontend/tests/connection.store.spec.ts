@@ -14,6 +14,16 @@ function emitServerMessage(msg: ServerMessage): void {
   }
 }
 
+/** Emits a socket close the way the signaling service does: the close code, then the `disconnected` status. */
+function emitSocketClose(code: number): void {
+  const service = signalingService as unknown as {
+    closeListeners: Set<Listener<number>>;
+    statusListeners: Set<Listener<'disconnected' | 'connected'>>;
+  };
+  for (const listener of service.closeListeners) listener(code);
+  for (const listener of service.statusListeners) listener('disconnected');
+}
+
 function emitWebrtcState(state: RTCPeerConnectionState): void {
   for (const listener of (webrtcService as unknown as { stateListeners: Set<Listener<RTCPeerConnectionState>> }).stateListeners) {
     listener(state);
@@ -172,5 +182,57 @@ describe('ConnectionStore (FE-CON)', () => {
 
     expect(sendSpy).toHaveBeenLastCalledWith({ type: 'leave_pair' });
     expect(useConnectionStore.getState().pairState).toBe('idle');
+  });
+
+  it('FE-CON-09: RATE_LIMITED on a pair request returns to idle with rateLimited', () => {
+    vi.spyOn(signalingService, 'send').mockReturnValue(true);
+    useConnectionStore.getState().requestPair('Blue Mango#774105');
+
+    emitServerMessage({ type: 'error', code: 'RATE_LIMITED', message: 'Too many pairing requests; wait a minute' });
+
+    const state = useConnectionStore.getState();
+    expect(state.pairState).toBe('idle');
+    expect(state.error).toBe('rateLimited');
+  });
+
+  it.each([
+    [1008, 'rateLimited'],
+    [1009, 'invalidMessage'],
+    [1013, 'serverBusy'],
+    [1006, null],
+  ] as const)('FE-CON-10: close code %i shows %s', (code, error) => {
+    emitSocketClose(code);
+
+    expect(useConnectionStore.getState().error).toBe(error);
+  });
+
+  it('FE-CON-11: serverBusy clears once the socket reconnects', () => {
+    emitSocketClose(1013);
+    const service = signalingService as unknown as { statusListeners: Set<Listener<'connected'>> };
+    for (const listener of service.statusListeners) listener('connected');
+
+    expect(useConnectionStore.getState().error).toBeNull();
+  });
+
+  it('FE-CON-12: a timed-out request shows requestTimedOut to the requester', () => {
+    vi.spyOn(signalingService, 'send').mockReturnValue(true);
+    useConnectionStore.getState().requestPair('Blue Mango#774105');
+
+    emitServerMessage({ type: 'pair_rejected', fromSessionId: 'b', message: 'expired', reason: 'timeout' });
+
+    const state = useConnectionStore.getState();
+    expect(state.pairState).toBe('idle');
+    expect(state.error).toBe('requestTimedOut');
+  });
+
+  it('FE-CON-13: a timed-out request closes the target prompt with requestTimedOut', () => {
+    emitServerMessage({ type: 'incoming_request', fromSessionId: 'a', fromDisplayName: 'Red Strawberry#022331' });
+
+    emitServerMessage({ type: 'pair_rejected', fromSessionId: 'a', message: 'expired', reason: 'timeout' });
+
+    const state = useConnectionStore.getState();
+    expect(state.incomingRequest).toBeNull();
+    expect(state.pairState).toBe('idle');
+    expect(state.error).toBe('requestTimedOut');
   });
 });
