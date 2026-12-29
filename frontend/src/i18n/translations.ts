@@ -19,6 +19,10 @@ export interface AppTranslations {
     readonly copyAriaLabel: string;
     readonly copied: string;
     readonly copyFailed: string;
+    readonly shareButton: string;
+    readonly shareAriaLabel: string;
+    readonly linkCopied: string;
+    readonly shareFailed: string;
     readonly connecting: string;
     readonly online: string;
     readonly offline: string;
@@ -133,6 +137,10 @@ export const translations: Record<Language, AppTranslations> = {
       copyAriaLabel: 'Copiar tu alias',
       copied: 'Copiado',
       copyFailed: 'No se pudo copiar',
+      shareButton: 'Compartir',
+      shareAriaLabel: 'Compartir enlace con tu alias',
+      linkCopied: 'Enlace copiado',
+      shareFailed: 'No se pudo compartir',
       connecting: 'Conectando al servidor…',
       online: 'En línea',
       offline: 'Sin conexión',
@@ -235,6 +243,10 @@ export const translations: Record<Language, AppTranslations> = {
       copyAriaLabel: 'Copy your alias',
       copied: 'Copied',
       copyFailed: 'Copy failed',
+      shareButton: 'Share',
+      shareAriaLabel: 'Share a link with your alias',
+      linkCopied: 'Link copied',
+      shareFailed: 'Could not share',
       connecting: 'Connecting to the server…',
       online: 'Online',
       offline: 'Offline',

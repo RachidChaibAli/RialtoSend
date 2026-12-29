@@ -1,18 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Loader2 } from 'lucide-react';
+import { Check, Copy, Loader2, Share2 } from 'lucide-react';
 import { useConnectionStore } from '../../stores/useConnectionStore';
 import { useI18n } from '../../i18n/I18nContext';
 import { logger } from '../../utils/logger';
 import { cn } from '../../utils/cn';
+import { buildAliasLink } from '../../utils/aliasLink';
 
-type CopyResult = 'copied' | 'failed' | null;
+/** Key into the `identity` translations. */
+type Feedback = 'copied' | 'copyFailed' | 'linkCopied' | 'shareFailed';
 
-const COPY_FEEDBACK_MS = 2000;
+const FEEDBACK_MS = 2000;
 
 export function PeerIdentityCard() {
   const displayName = useConnectionStore((s) => s.displayName);
   const connectionState = useConnectionStore((s) => s.connectionState);
-  const [copyResult, setCopyResult] = useState<CopyResult>(null);
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
   const feedbackTimer = useRef<number | null>(null);
   const { t } = useI18n();
 
@@ -22,18 +24,41 @@ export function PeerIdentityCard() {
     };
   }, []);
 
+  const showFeedback = (next: Feedback | null) => {
+    if (feedbackTimer.current) window.clearTimeout(feedbackTimer.current);
+    setFeedback(next);
+    if (next) feedbackTimer.current = window.setTimeout(() => setFeedback(null), FEEDBACK_MS);
+  };
+
   const handleCopy = async () => {
     if (!displayName) return;
-    if (feedbackTimer.current) window.clearTimeout(feedbackTimer.current);
-    setCopyResult(null);
+    showFeedback(null);
     try {
       await navigator.clipboard.writeText(displayName);
-      setCopyResult('copied');
+      showFeedback('copied');
     } catch (err) {
       logger.warn('[Identity] Clipboard write failed:', err);
-      setCopyResult('failed');
+      showFeedback('copyFailed');
     }
-    feedbackTimer.current = window.setTimeout(() => setCopyResult(null), COPY_FEEDBACK_MS);
+  };
+
+  const handleShare = async () => {
+    if (!displayName) return;
+    showFeedback(null);
+    const url = buildAliasLink(window.location.origin, displayName);
+    try {
+      if (typeof navigator.share === 'function') {
+        await navigator.share({ url });
+      } else {
+        await navigator.clipboard.writeText(url);
+        showFeedback('linkCopied');
+      }
+    } catch (err) {
+      // The user closed the share menu.
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      logger.warn('[Identity] Sharing the alias link failed:', err);
+      showFeedback('shareFailed');
+    }
   };
 
   const isOnline = connectionState === 'connected';
@@ -58,7 +83,7 @@ export function PeerIdentityCard() {
         )}
       </div>
 
-      <div className="flex w-full items-center justify-end gap-3 sm:w-auto">
+      <div className="flex w-full flex-wrap items-center justify-end gap-3 sm:w-auto">
         <div className="flex items-center gap-2 rounded-full border border-slate-800 bg-slate-950 px-2.5 py-1 text-xs text-slate-400">
           <span
             aria-hidden="true"
@@ -71,23 +96,39 @@ export function PeerIdentityCard() {
         </div>
 
         {displayName ? (
-          <div className="relative flex items-center gap-2">
+          <div className="relative flex flex-wrap items-center justify-end gap-2">
             <button
               type="button"
               onClick={() => void handleCopy()}
               aria-label={t.identity.copyAriaLabel}
               className="flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
             >
-              {copyResult === 'copied' ? (
+              {feedback === 'copied' ? (
                 <Check aria-hidden="true" className="size-3.5 text-emerald-400" />
               ) : (
                 <Copy aria-hidden="true" className="size-3.5" />
               )}
               <span>{t.identity.copyButton}</span>
             </button>
-            {/* Live region outside the button: a button's children are not reliably announced */}
-            <span role="status" className={cn('text-xs', copyResult === 'failed' ? 'text-red-400' : 'text-emerald-400')}>
-              {copyResult === 'copied' ? t.identity.copied : copyResult === 'failed' ? t.identity.copyFailed : ''}
+            <button
+              type="button"
+              onClick={() => void handleShare()}
+              aria-label={t.identity.shareAriaLabel}
+              className="flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
+            >
+              {feedback === 'linkCopied' ? (
+                <Check aria-hidden="true" className="size-3.5 text-emerald-400" />
+              ) : (
+                <Share2 aria-hidden="true" className="size-3.5" />
+              )}
+              <span>{t.identity.shareButton}</span>
+            </button>
+            {/* Live region outside the buttons: a button's children are not reliably announced */}
+            <span
+              role="status"
+              className={cn('text-xs', feedback === 'copyFailed' || feedback === 'shareFailed' ? 'text-red-400' : 'text-emerald-400')}
+            >
+              {feedback ? t.identity[feedback] : ''}
             </span>
           </div>
         ) : null}

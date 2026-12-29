@@ -1,10 +1,11 @@
-import { useId, useState, type FormEvent } from 'react';
+import { useEffect, useId, useState, type FormEvent } from 'react';
 import { Loader2, Unlink } from 'lucide-react';
 import { useConnectionStore } from '../../stores/useConnectionStore';
 import { useI18n } from '../../i18n/I18nContext';
+import { parseAliasLink } from '../../utils/aliasLink';
 
 export function ConnectForm() {
-  const [target, setTarget] = useState('');
+  const [target, setTarget] = useState(() => parseAliasLink(window.location.pathname, window.location.hash) ?? '');
   const pairState = useConnectionStore((s) => s.pairState);
   const peerDisplayName = useConnectionStore((s) => s.peerDisplayName);
   const webrtcState = useConnectionStore((s) => s.webrtcState);
@@ -16,6 +17,13 @@ export function ConnectForm() {
   const { t } = useI18n();
   const inputId = useId();
   const errorId = useId();
+
+  // The alias is already in the field: drop it from the URL so a reload does not bring back a stale one.
+  useEffect(() => {
+    if (parseAliasLink(window.location.pathname, window.location.hash)) {
+      window.history.replaceState(null, '', '/');
+    }
+  }, []);
 
   const isPaired = pairState === 'paired';
   const isRequesting = pairState === 'outgoing_request';

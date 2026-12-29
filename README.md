@@ -2,7 +2,7 @@
 
 [![CI/CD](https://github.com/RachidChaibAli/RialtoSend/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/RachidChaibAli/RialtoSend/actions/workflows/ci-cd.yml)
 
-Send files directly between two browsers. Each browser gets an alias such as `Red Strawberry#022331`. You pair two devices by alias, and the files then travel browser to browser over an encrypted WebRTC data channel. The server only introduces the peers and never sees the files.
+Send files directly between two browsers. Each browser gets an alias such as `Red Strawberry#022331`. You pair two devices by alias, typed in or opened from a shared link such as `https://<host>/Red-Strawberry#022331`, and the files then travel browser to browser over an encrypted WebRTC data channel. The server only introduces the peers and never sees the files.
 
 ## Architecture
 

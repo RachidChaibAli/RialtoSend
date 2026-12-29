@@ -59,6 +59,7 @@ There are three layers. Services are module singletons, Zustand stores orchestra
 - Message types live in `types/signaling.types.ts` (must match `backend/src/backend/schemas.py`) and `types/transfer.types.ts`.
 - i18n: `i18n/translations.ts` (es/en, `format()` for `{placeholders}`), with the choice persisted in `localStorage` under `p2p_app_language`.
 - Logging: always use `utils/logger.ts`. Production logs only warn/error (debug output contains IP addresses); `localStorage.setItem('p2p_debug', '1')` enables full logs.
+- Pairing links: `utils/aliasLink.ts` builds and parses `https://<host>/Adjective-Noun#NNNNNN`. The identity card shares it; `ConnectForm` prefills the alias from it, resets the URL to `/` and never sends the request by itself.
 - UI: prompts use `components/ui/Modal.tsx` (native `<dialog>`); progress uses `<progress class="transfer-progress">`.
 
 ### Deployment
