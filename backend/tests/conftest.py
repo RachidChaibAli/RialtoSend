@@ -1,7 +1,13 @@
 import pytest
 from starlette.testclient import TestClient
 
-from backend.main import app
+from backend.main import app, manager
+
+
+@pytest.fixture(autouse=True)
+def clean_aliases():
+    yield
+    manager.aliases.clear()
 
 
 @pytest.fixture

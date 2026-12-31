@@ -25,6 +25,7 @@ const CLOSE_CODE_ERROR_KEYS: Partial<Record<number, ConnectionErrorKey>> = {
   1008: 'rateLimited',
   1009: 'invalidMessage',
   1013: 'serverBusy',
+  4001: 'aliasReplaced',
 };
 
 interface ConnectionStore {
@@ -209,10 +210,17 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
         }
       });
 
+      // A suspended tab loses its socket; do not make the user wait for the backoff delay on return.
+      const onVisibilityChange = () => {
+        if (document.visibilityState === 'visible') signalingService.reconnectNow();
+      };
+      document.addEventListener('visibilitychange', onVisibilityChange);
+
       signalingService.connect();
 
       return () => {
         clearGraceTimer();
+        document.removeEventListener('visibilitychange', onVisibilityChange);
         unsubClose();
         unsubStatus();
         unsubMsg();

@@ -25,6 +25,8 @@ class WelcomeMessage(BaseModel):
     type: Literal["welcome"] = "welcome"
     sessionId: str
     displayName: str
+    # Recovers displayName on a later connection; must never be logged
+    aliasToken: str
 
 
 class IncomingRequestMessage(BaseModel):
@@ -99,8 +101,13 @@ class LeavePairClientMessage(BaseModel):
     type: Literal["leave_pair"]
 
 
+class ResumeAliasClientMessage(BaseModel):
+    type: Literal["resume_alias"]
+    token: str = Field(min_length=1, max_length=100)
+
+
 ClientIncomingMessage = Annotated[
-    RequestPairClientMessage | AcceptPairClientMessage | RejectPairClientMessage | SignalClientMessage | LeavePairClientMessage,
+    RequestPairClientMessage | AcceptPairClientMessage | RejectPairClientMessage | SignalClientMessage | LeavePairClientMessage | ResumeAliasClientMessage,
     Field(discriminator="type"),
 ]
 

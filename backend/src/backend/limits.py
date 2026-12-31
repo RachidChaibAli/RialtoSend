@@ -24,10 +24,27 @@ PAIR_REQUEST_TIMEOUT_S = 60.0
 # Messages waiting to be written to one client before it counts as not reading.
 OUTBOUND_QUEUE_MAX = 256
 
-# WebSocket close codes (RFC 6455).
+# An alias stays reserved, and its token valid, for this long after its owner disconnects...
+ALIAS_AWAY_TTL_S = 3600.0
+# ...but a token is never valid for longer than this after the alias was assigned.
+ALIAS_MAX_AGE_S = 12 * 3600.0
+
+# Alias tokens remembered at once (about 36 MB); the oldest is forgotten beyond this.
+MAX_ALIAS_TOKENS = 100_000
+
+# An unpaired connection without activity is closed after this many seconds.
+IDLE_TIMEOUT_S = 3600.0
+
+# Keepalive: a connection that does not answer a ping in time is dropped (keep in sync with the Dockerfile).
+PING_INTERVAL_S = 20.0
+PING_TIMEOUT_S = 20.0
+
+# WebSocket close codes: RFC 6455, then application codes.
 CLOSE_POLICY_VIOLATION = 1008
 CLOSE_MESSAGE_TOO_BIG = 1009
 CLOSE_TRY_AGAIN_LATER = 1013
+CLOSE_REPLACED = 4001
+CLOSE_IDLE = 4002
 
 
 class TokenBucket:

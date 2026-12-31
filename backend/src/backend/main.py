@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 import uuid
 from collections.abc import Coroutine
 from typing import Any
@@ -25,6 +26,7 @@ from backend.schemas import (
     PeerDisconnectedMessage,
     RejectPairClientMessage,
     RequestPairClientMessage,
+    ResumeAliasClientMessage,
     SignalClientMessage,
     SignalMessage,
     WelcomeMessage,
@@ -125,8 +127,7 @@ async def send_to(session: ClientSession, data: dict[str, Any]) -> bool:
             session.session_id,
             limits.OUTBOUND_QUEUE_MAX,
         )
-        await handle_disconnect(session.session_id)
-        spawn(close_quietly(session.websocket, limits.CLOSE_POLICY_VIOLATION))
+        await drop_session(session, limits.CLOSE_POLICY_VIOLATION)
         return False
 
 
@@ -147,7 +148,9 @@ async def handle_disconnect(session_id: str) -> None:
         return
 
     session.closed = True
+    manager.aliases.release(session.alias_token)
     session.cancel_pair_timer()
+    session.cancel_idle_timer()
     if session.writer_task:
         session.writer_task.cancel()
     logger.info("Client disconnected: %s (%s)", session.display_name, session.session_id)
@@ -172,6 +175,69 @@ async def handle_disconnect(session_id: str) -> None:
                 message="Peer disconnected while request was pending",
             )
             await send_to(target, rej.model_dump())
+
+
+async def drop_session(session: ClientSession, code: int) -> None:
+    """Removes the session at once, then closes its socket without waiting for the client."""
+    await handle_disconnect(session.session_id)
+    spawn(close_quietly(session.websocket, code))
+
+
+def is_idle_expired(session: ClientSession) -> bool:
+    return session.state == ClientState.IDLE and time.monotonic() - session.last_activity >= limits.IDLE_TIMEOUT_S
+
+
+async def close_if_idle(session: ClientSession) -> None:
+    # Checked again: a message may have been handled since the timer fired
+    if session.closed or not is_idle_expired(session):
+        watch_idle(session)
+        return
+    logger.info("Closing idle session %s", session.session_id)
+    await drop_session(session, limits.CLOSE_IDLE)
+
+
+def watch_idle(session: ClientSession) -> None:
+    """Closes the session once it has been idle for the whole timeout; otherwise checks again later."""
+    if session.closed:
+        return
+    if is_idle_expired(session):
+        spawn(close_if_idle(session))
+        return
+    remaining = session.last_activity + limits.IDLE_TIMEOUT_S - time.monotonic()
+    delay = remaining if remaining > 0 else limits.IDLE_TIMEOUT_S
+    session.idle_timer = asyncio.get_running_loop().call_later(delay, watch_idle, session)
+
+
+async def send_welcome(session: ClientSession) -> None:
+    welcome = WelcomeMessage(
+        sessionId=session.session_id,
+        displayName=session.display_name,
+        aliasToken=session.alias_token,
+    )
+    await send_to(session, welcome.model_dump())
+
+
+async def handle_resume_alias(session: ClientSession, msg: ResumeAliasClientMessage) -> None:
+    if session.state != ClientState.IDLE or session.alias_resume_used:
+        await send_error(session, ErrorCode.INVALID_STATE, "The alias can be recovered only once, before pairing")
+        return
+    session.alias_resume_used = True
+
+    alias = manager.aliases.recover(msg.token)
+    if alias is None:
+        logger.info("Session %s presented an unknown or expired alias token", session.session_id)
+    elif alias != session.display_name:
+        holder = manager.find_peer(alias)
+        if holder:
+            logger.info("Session %s replaces %s as %s", session.session_id, holder.session_id, alias)
+            # Unregistered before the rename, so its later cleanup cannot remove the alias again
+            await drop_session(holder, limits.CLOSE_REPLACED)
+        manager.aliases.forget(session.display_name)
+        manager.rename(session, alias)
+        manager.aliases.hold(msg.token)
+        session.alias_token = msg.token
+        logger.info("Session %s recovered alias %s", session.session_id, alias)
+    await send_welcome(session)
 
 
 async def expire_pair_request(requester_id: str, target_id: str) -> None:
@@ -366,7 +432,7 @@ async def websocket_endpoint(websocket: WebSocket):
     session_id = str(uuid.uuid4())
     display_name = generate_display_name()
     for _ in range(100):
-        if manager.find_peer(display_name) is None:
+        if not manager.is_alias_taken(display_name):
             break
         display_name = generate_display_name()
     else:
@@ -375,10 +441,12 @@ async def websocket_endpoint(websocket: WebSocket):
     session = ClientSession(
         session_id=session_id,
         display_name=display_name,
+        alias_token=manager.aliases.issue(display_name),
         websocket=websocket,
     )
     manager.register(session)
     session.writer_task = asyncio.create_task(write_loop(session))
+    watch_idle(session)
     logger.info(
         "New WebSocket client connected from %s:%s -> %s (%s) [Total active: %d]",
         client_host,
@@ -388,15 +456,14 @@ async def websocket_endpoint(websocket: WebSocket):
         len(manager.sessions),
     )
 
-    # Send Welcome message
-    welcome = WelcomeMessage(sessionId=session_id, displayName=display_name)
-    await send_to(session, welcome.model_dump())
+    await send_welcome(session)
 
     try:
         while not session.closed:
             text_data = await websocket.receive_text()
             if session.closed:
                 break
+            session.touch()
 
             # Protect server memory from oversized payload DoS (uvicorn also caps frames at this size)
             payload_bytes = len(text_data.encode("utf-8"))
@@ -446,6 +513,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     await handle_signal(session, message)
                 case LeavePairClientMessage():
                     await handle_leave_pair(session)
+                case ResumeAliasClientMessage():
+                    await handle_resume_alias(session, message)
 
     except WebSocketDisconnect:
         pass
@@ -467,6 +536,8 @@ def main():
         reload=os.environ.get("RELOAD", "").lower() in ("1", "true"),
         # Frames over this size are dropped before they are buffered (keep in sync with the Dockerfile)
         ws_max_size=MAX_MESSAGE_SIZE_BYTES,
+        ws_ping_interval=limits.PING_INTERVAL_S,
+        ws_ping_timeout=limits.PING_TIMEOUT_S,
     )
 
 

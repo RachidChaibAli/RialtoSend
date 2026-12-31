@@ -199,6 +199,8 @@ describe('ConnectionStore (FE-CON)', () => {
     [1008, 'rateLimited'],
     [1009, 'invalidMessage'],
     [1013, 'serverBusy'],
+    [4001, 'aliasReplaced'],
+    [4002, null],
     [1006, null],
   ] as const)('FE-CON-10: close code %i shows %s', (code, error) => {
     emitSocketClose(code);
@@ -234,5 +236,33 @@ describe('ConnectionStore (FE-CON)', () => {
     expect(state.incomingRequest).toBeNull();
     expect(state.pairState).toBe('idle');
     expect(state.error).toBe('requestTimedOut');
+  });
+
+  it('FE-CON-14: aliasReplaced stays visible after reconnecting with a new alias', () => {
+    emitSocketClose(4001);
+    const service = signalingService as unknown as { statusListeners: Set<Listener<'connected'>> };
+    for (const listener of service.statusListeners) listener('connected');
+    emitServerMessage({ type: 'welcome', sessionId: 's', displayName: 'Blue Owl#000002', aliasToken: 't' });
+
+    const state = useConnectionStore.getState();
+    expect(state.displayName).toBe('Blue Owl#000002');
+    expect(state.error).toBe('aliasReplaced');
+  });
+
+  it('FE-CON-15: returning to the tab reconnects, hiding it does not, and cleanup stops it', () => {
+    const reconnect = vi.spyOn(signalingService, 'reconnectNow').mockImplementation(() => {});
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+    const change = (state: DocumentVisibilityState) => {
+      visibility.mockReturnValue(state);
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+
+    change('hidden');
+    expect(reconnect).not.toHaveBeenCalled();
+    change('visible');
+    expect(reconnect).toHaveBeenCalledTimes(1);
+    dispose();
+    change('visible');
+    expect(reconnect).toHaveBeenCalledTimes(1);
   });
 });

@@ -22,6 +22,8 @@ export interface WelcomeServerMessage {
   type: 'welcome';
   sessionId: string;
   displayName: string;
+  /** Recovers `displayName` on a later connection. Must never be logged. */
+  aliasToken: string;
 }
 
 export interface IncomingRequestServerMessage {
@@ -94,12 +96,19 @@ export interface LeavePairClientMessage {
   type: 'leave_pair';
 }
 
+/** Only valid as the first message of a connection; the server answers with a second `welcome`. */
+export interface ResumeAliasClientMessage {
+  type: 'resume_alias';
+  token: string;
+}
+
 export type ClientMessage =
   | RequestPairClientMessage
   | AcceptPairClientMessage
   | RejectPairClientMessage
   | SignalClientMessage
-  | LeavePairClientMessage;
+  | LeavePairClientMessage
+  | ResumeAliasClientMessage;
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected';
 export type PairState = 'idle' | 'outgoing_request' | 'incoming_request' | 'paired';

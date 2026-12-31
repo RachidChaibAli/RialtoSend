@@ -79,6 +79,22 @@ flowchart TD
 
 ---
 
+### Alias recovery
+An alias stays reserved in memory for as long as a connection holds it and for one hour after that connection closes. It can be recovered for at most 12 hours from when it was assigned: an alias is temporary and belongs to nobody. When a suspended or reloaded tab reconnects, it presents its token and gets the same alias back. The pairing is not recovered.
+
+```mermaid
+sequenceDiagram
+    participant A as Client A
+    participant S as FastAPI Backend (WS)
+    A->>S: Connect WebSocket
+    S-->>A: welcome { displayName: temporary alias, aliasToken }
+    A->>S: resume_alias { token: stored token }
+    Note over S: Closes an older connection that holds the alias (4001)
+    S-->>A: welcome { displayName: recovered alias, aliasToken: same token }
+```
+
+---
+
 ## 4. WebRTC Connection Establishment Flow
 
 ```mermaid
@@ -119,5 +135,6 @@ sequenceDiagram
 1. **No Data Retention:** File payloads never reach the server.
 2. **End-to-End Encryption:** WebRTC Data Channels enforce DTLS (Datagram Transport Layer Security) encryption out of the box.
 3. **Explicit Consent:** A connection is never established automatically; target peers must explicitly click "Accept" before any signaling or data transfer starts.
-4. **Instant Teardown:** Disconnecting the WebSocket immediately unpairs the peer and notifies the partner, preventing stale sessions.
+4. **Instant Teardown:** Disconnecting the WebSocket immediately unpairs the peer and notifies the partner, preventing stale sessions. An unpaired connection without activity is closed after one hour.
+5. **Alias Ownership:** Knowing an alias is not enough to take it: recovering it needs the random token that only its owner received.
 

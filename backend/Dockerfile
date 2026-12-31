@@ -32,4 +32,5 @@ USER 10001
 
 # Single worker on purpose: sessions live in process memory
 # --ws-max-size drops frames over 64 KiB before they are buffered (MAX_MESSAGE_SIZE_BYTES)
-CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--ws-max-size", "65536"]
+# --ws-ping-* drop connections that stop answering (PING_INTERVAL_S, PING_TIMEOUT_S)
+CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--ws-max-size", "65536", "--ws-ping-interval", "20", "--ws-ping-timeout", "20"]

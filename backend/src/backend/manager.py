@@ -1,10 +1,12 @@
 import asyncio
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import WebSocket
 
 from backend import limits
+from backend.alias_registry import AliasRegistry
 from backend.limits import TokenBucket
 from backend.schemas import ClientState
 
@@ -39,6 +41,8 @@ def _outbox() -> "asyncio.Queue[OutboundItem]":
 class ClientSession:
     session_id: str
     display_name: str
+    # Recovers display_name on a later connection; empty only in tests that never send a welcome
+    alias_token: str = field(default="", repr=False, kw_only=True)
     websocket: WebSocket
     state: ClientState = ClientState.IDLE
     pending_peer_id: str | None = None
@@ -50,9 +54,22 @@ class ClientSession:
     pair_timer: asyncio.TimerHandle | None = None
     # Set once the server has decided to end the session; later messages are ignored
     closed: bool = False
+    # A connection may present an alias token only once
+    alias_resume_used: bool = False
+    # Last client message or pairing change
+    last_activity: float = field(default_factory=time.monotonic)
+    idle_timer: asyncio.TimerHandle | None = None
     message_bucket: TokenBucket = field(default_factory=_message_bucket)
     invalid_bucket: TokenBucket = field(default_factory=_invalid_bucket)
     pair_request_bucket: TokenBucket = field(default_factory=_pair_request_bucket)
+
+    def touch(self) -> None:
+        self.last_activity = time.monotonic()
+
+    def cancel_idle_timer(self) -> None:
+        if self.idle_timer:
+            self.idle_timer.cancel()
+            self.idle_timer = None
 
     def cancel_pair_timer(self) -> None:
         if self.pair_timer:
@@ -62,6 +79,7 @@ class ClientSession:
     def reset(self) -> None:
         """Reset session to idle state without any pending or active peer."""
         self.cancel_pair_timer()
+        self.touch()
         self.state = ClientState.IDLE
         self.pending_peer_id = None
         self.paired_peer_id = None
@@ -85,6 +103,7 @@ class ConnectionManager:
         self.sessions: dict[str, ClientSession] = {}
         # Maps lowercased display_name -> session_id for fast lookup
         self.display_name_to_id: dict[str, str] = {}
+        self.aliases = AliasRegistry()
 
     def register(self, session: ClientSession) -> None:
         self.sessions[session.session_id] = session
@@ -95,6 +114,15 @@ class ConnectionManager:
         if session:
             self.display_name_to_id.pop(session.display_name.lower(), None)
         return session
+
+    def rename(self, session: ClientSession, display_name: str) -> None:
+        self.display_name_to_id.pop(session.display_name.lower(), None)
+        session.display_name = display_name
+        self.display_name_to_id[display_name.lower()] = session.session_id
+
+    def is_alias_taken(self, display_name: str) -> bool:
+        """True while a connection holds the alias or its token is still valid."""
+        return self.find_peer(display_name) is not None or self.aliases.is_reserved(display_name)
 
     def get_by_id(self, session_id: str) -> ClientSession | None:
         return self.sessions.get(session_id)

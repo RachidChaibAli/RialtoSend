@@ -1,5 +1,6 @@
 import type { ClientMessage, ConnectionState, ServerMessage } from '../types/signaling.types';
 import { logger } from '../utils/logger';
+import { aliasSession } from './aliasSession';
 
 type MessageListener = (msg: ServerMessage) => void;
 type StatusListener = (state: ConnectionState) => void;
@@ -8,6 +9,18 @@ type CloseListener = (code: number) => void;
 
 const INITIAL_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 30000;
+
+/** Another connection recovered this one's alias. */
+const CLOSE_REPLACED = 4001;
+/** The server closed an unpaired connection without activity. */
+const CLOSE_IDLE = 4002;
+
+/** Copy of a message that is safe to log: an alias token lets anyone take the alias. */
+function redactTokens(message: ServerMessage | ClientMessage): object {
+  if (message.type === 'welcome') return { ...message, aliasToken: '[redacted]' };
+  if (message.type === 'resume_alias') return { ...message, token: '[redacted]' };
+  return message;
+}
 
 export class SignalingService {
   private ws: WebSocket | null = null;
@@ -18,6 +31,12 @@ export class SignalingService {
   private reconnectTimer: number | null = null;
   private reconnectAttempts = 0;
   private url: string;
+  /** Reading the alias token, before the socket exists. */
+  private isPreparing = false;
+  /** Closed for being idle while hidden: reconnects only when the tab is visible. */
+  private isWaitingForVisibility = false;
+  /** A token was sent, so the first `welcome` carries a temporary alias. */
+  private ignoreNextWelcome = false;
 
   constructor() {
     // Secure context only: nginx (production) and the Vite dev server (basic SSL)
@@ -26,18 +45,42 @@ export class SignalingService {
   }
 
   connect(): void {
+    this.isExplicitDisconnect = false;
+    if (this.isPreparing) return;
     if (this.ws && (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)) {
       return;
     }
 
-    this.isExplicitDisconnect = false;
-    logger.info('[Signaling] Connecting to', this.url);
+    this.isWaitingForVisibility = false;
+    this.isPreparing = true;
     this.emitStatus('connecting');
+    void aliasSession.claim().then((token) => {
+      this.isPreparing = false;
+      if (!this.isExplicitDisconnect) this.open(token);
+    });
+  }
+
+  /** Reconnects without waiting for the backoff delay. Does nothing unless a reconnection is pending. */
+  reconnectNow(): void {
+    if (!this.reconnectTimer && !this.isWaitingForVisibility) return;
+    if (this.reconnectTimer) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectAttempts = 0;
+    this.connect();
+  }
+
+  private open(aliasToken: string | null): void {
+    logger.info('[Signaling] Connecting to', this.url);
+    this.ignoreNextWelcome = false;
     this.ws = new WebSocket(this.url);
 
     this.ws.onopen = () => {
       this.reconnectAttempts = 0;
       logger.info('[Signaling] Connected');
+      // Sent before anything else: the server accepts it only while unpaired.
+      if (aliasToken) this.ignoreNextWelcome = this.send({ type: 'resume_alias', token: aliasToken });
       this.emitStatus('connected');
     };
 
@@ -49,7 +92,14 @@ export class SignalingService {
         logger.error('[Signaling] Failed to parse server message:', err);
         return;
       }
-      logger.debug('[Signaling] Received', data.type, data);
+      logger.debug('[Signaling] Received', data.type, redactTokens(data));
+      if (data.type === 'welcome') {
+        if (this.ignoreNextWelcome) {
+          this.ignoreNextWelcome = false;
+          return;
+        }
+        aliasSession.save(data.displayName, data.aliasToken);
+      }
       this.messageListeners.forEach((listener) => listener(data));
     };
 
@@ -62,9 +112,16 @@ export class SignalingService {
         reconnecting,
       });
       this.ws = null;
+      if (event.code === CLOSE_REPLACED) aliasSession.discard();
       this.closeListeners.forEach((listener) => listener(event.code));
       this.emitStatus('disconnected');
-      if (reconnecting && !this.reconnectTimer) {
+      if (reconnecting && event.code === CLOSE_IDLE) {
+        if (document.visibilityState === 'visible') {
+          this.connect();
+        } else {
+          this.isWaitingForVisibility = true;
+        }
+      } else if (reconnecting && !this.reconnectTimer) {
         const delay = Math.min(INITIAL_RECONNECT_DELAY_MS * 2 ** this.reconnectAttempts, MAX_RECONNECT_DELAY_MS);
         this.reconnectAttempts++;
         logger.info(`[Signaling] Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts})`);
@@ -83,6 +140,7 @@ export class SignalingService {
 
   disconnect(): void {
     this.isExplicitDisconnect = true;
+    this.isWaitingForVisibility = false;
     this.reconnectAttempts = 0;
     if (this.reconnectTimer) {
       window.clearTimeout(this.reconnectTimer);
@@ -104,7 +162,7 @@ export class SignalingService {
       logger.warn(`[Signaling] Cannot send "${message.type}": WebSocket is not open`);
       return false;
     }
-    logger.debug('[Signaling] Sending', message.type, message);
+    logger.debug('[Signaling] Sending', message.type, redactTokens(message));
     this.ws.send(JSON.stringify(message));
     return true;
   }

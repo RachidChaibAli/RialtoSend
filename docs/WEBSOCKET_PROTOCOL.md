@@ -15,9 +15,13 @@ Sent immediately after the WebSocket handshake is accepted. `displayName` has th
 {
   "type": "welcome",
   "sessionId": "c3d4e5f6-7a8b-4c0d-9e1f-2a3b4c5d6e7f",
-  "displayName": "Red Strawberry#022331"
+  "displayName": "Red Strawberry#022331",
+  "aliasToken": "Zk3v0m1Qw8rT5yUeXaBcDfGhJkLnPq2s4t6v8x0z1A7"
 }
 ```
+`aliasToken` recovers `displayName` on a later connection (see `resume_alias`). It is valid while the connection is open and for one hour after it closes, but never for more than 12 hours from when the alias was assigned. It is a secret: never put it in a URL or a log.
+
+The server does not assign an alias to anyone else while its token is valid or a connection holds it. It remembers at most 100,000 tokens and forgets the oldest beyond that.
 
 ### 2.2. `incoming_request`
 Sent to Peer B when Peer A requests to connect with B.
@@ -109,6 +113,10 @@ The server closes a connection with one of these codes:
 | `1008` (policy violation) | The client sent more than 30 messages per second on average (burst of 100), more than one invalid message per second (burst of 10), or left 256 server messages unread. |
 | `1009` (message too big) | A message was larger than 64 KiB (65536 bytes). It is not processed. |
 | `1013` (try again later) | The server already holds 2000 sessions. The socket is closed before `welcome`. |
+| `4001` (replaced) | Another connection recovered this connection's alias. The client must discard its token. |
+| `4002` (idle) | The connection was `idle` for one hour without sending a message or changing pairing state. The client reconnects only while its tab is visible. |
+
+The server pings every connection every 20 seconds and drops one that does not answer within 20 seconds. Ping answers do not count as activity for `4002`.
 
 Before a connection reaches the server, nginx refuses with HTTP 403 a `/ws` handshake whose `Origin` is not the site's own origin, and with HTTP 429 more than 10 concurrent sockets or 30 handshakes per minute (burst of 20) from one IP. A browser sees either as close code `1006`.
 
@@ -164,3 +172,16 @@ Optional message to manually disconnect from the current partner and return to `
 }
 ```
 
+### 3.6. `resume_alias`
+Recovers the alias of an earlier connection. A client that holds a token sends it as its first message and ignores the first `welcome`.
+```json
+{
+  "type": "resume_alias",
+  "token": "Zk3v0m1Qw8rT5yUeXaBcDfGhJkLnPq2s4t6v8x0z1A7"
+}
+```
+The server answers with a second `welcome`:
+- Valid token: it carries the recovered alias and the same token, whose 12-hour limit does not change. If another connection still holds the alias, that connection is closed with `4001`.
+- Unknown or expired token: it repeats the alias and token of the first `welcome`.
+
+It is accepted once per connection and only while `idle`; otherwise the server replies `INVALID_STATE`.

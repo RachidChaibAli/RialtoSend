@@ -3,7 +3,12 @@
 Pending work, not yet specified. Start each item with an OpenSpec change. See [AUDIT.md](AUDIT.md) for the full audit and what was fixed.
 
 ## Next (reported in production, 2026-12-24)
-- **A short network drop ends the whole transfer.** A brief Wi-Fi interruption should not abort the batch. At minimum, survive a short drop (the 6 s `disconnected` grace period and ICE restart); ideally resume from the last received byte. Related: losing the signaling WebSocket ends the pair, and the alias changes on reconnection (both below).
+- **A short network drop ends the whole transfer.** The goal: after a brief cut the transfer reconnects and continues, however long it has been running. Today it continues only if both connections survive or WebRTC recovers within the 6 s `disconnected` grace period. Losing the signaling WebSocket ends the pair on both sides, even when the direct connection is still healthy. Plan:
+  1. When the WebSocket drops, keep the WebRTC connection and the transfer, and have the server hold the pair for a while (about 60 s) so the client can return to it.
+  2. When WebRTC drops, try an ICE restart before leaving the pair.
+  3. If the connection must be created again, resume from the last stored byte (see "Resume interrupted transfers" below).
+
+  Do not identify the returning peer by its alias token: it expires 12 hours after the alias was assigned, and a transfer can last longer.
 - **Widen the transfer over several channels.** Plan sending over several data channels at once (the chunk header already carries file index and offset, so chunks can arrive in any order and be written at their offset). Channels of one `RTCPeerConnection` share a single SCTP association and its congestion control, so they mainly help when one channel's buffer limit is the cap; several peer connections give independent associations. Measure first (RTT, the 512 KB / 256 KB buffered-amount thresholds, chunk size) to see whether one channel is the cap.
 
 ## Security hardening (audit 2026-12-29, AUDIT.md section 8)
@@ -21,6 +26,7 @@ Pending work, not yet specified. Start each item with an OpenSpec change. See [A
 
 ## Features and debt
 - On mobile, make saving straight to Downloads the main action of the incoming-transfer prompt, and choosing a destination folder a secondary one. Picking a destination is not the usual pattern on phones, where files just go to Downloads. Today `IncomingTransferModal.tsx` opens the save dialog or folder picker wherever the browser supports it.
+- Review the translations and the language selector. A screenshot from a phone shows Spanish twice in the selector (reported 2026-12-31).
 - End-to-end integrity check per file (SHA-256 or CRC32).
 - Resume interrupted transfers. Received bytes now persist in OPFS and chunks carry their offset, so it needs a session that survives a drop, a `file_resume {offerId, fileId, offset}` message and a manifest of the offer in OPFS.
 - Send several files of a batch at once. The chunk header already names the file, so the receiver can write them in parallel.
@@ -29,12 +35,11 @@ Pending work, not yet specified. Start each item with an OpenSpec change. See [A
 - Without OPFS (some private modes), large files can exhaust the tab (about 1.5-2 GB). Building the `Blob` on completion copies the chunks, so the peak is about twice the file size. The offer prompt warns above 1 GiB.
 - Receiving has no backpressure: the data channel keeps delivering whatever the disk does, so a slow disk grows memory. Needs receiver-to-sender flow control (for example a periodic ack every N MB that the sender waits for).
 - A transfer that fails before its export leaves the empty destination file created by the save dialog (and possibly a Chrome `.crswap` file if the tab dies during the export copy).
-- Losing the signaling WebSocket ends the pair, even when the direct WebRTC transfer is still healthy.
-- The server assigns a new alias on every reconnection; a peer must re-enter it after a network drop.
 
 ## Testing
 - Missing store tests: read-ahead.
-- No tests for the signaling service or UI components.
+- No tests for UI components.
+- Alias recovery is not checked on real phones yet: on Android and iOS, share the link to another app, return after 10 s, 2 min and 10 min, and check that the alias is the same and how long the reconnection takes.
 - Not checked by hand yet: the native save dialog, folder picker (including a name collision) and per-file destinations in Chrome or Edge, with the "Guardando…" state during the copy. Brave turns these dialogs off.
 - No real-browser test of the WebRTC lifecycle: add a Playwright test with two browser contexts (pair, transfer, download) and run it in CI against `docker compose`.
 

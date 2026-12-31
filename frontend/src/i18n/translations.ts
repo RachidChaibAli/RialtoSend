@@ -116,6 +116,7 @@ export interface AppTranslations {
     readonly peerDiskFull: string;
     readonly rateLimited: string;
     readonly serverBusy: string;
+    readonly aliasReplaced: string;
     readonly requestTimedOut: string;
     readonly invalidOffer: string;
     readonly tooManyFiles: string;
@@ -224,6 +225,7 @@ export const translations: Record<Language, AppTranslations> = {
       peerDiskFull: 'El otro dispositivo se ha quedado sin espacio.',
       rateLimited: 'Demasiadas solicitudes seguidas. Espera un minuto y vuelve a intentarlo.',
       serverBusy: 'El servidor está lleno ahora mismo. Se reintentará automáticamente.',
+      aliasReplaced: 'Tu alias se ha abierto en otra conexión, así que aquí tienes uno nuevo.',
       requestTimedOut: 'La solicitud caducó sin respuesta.',
       invalidOffer: 'El envío no es válido y se ha rechazado.',
       tooManyFiles: 'Puedes enviar hasta 10 000 archivos a la vez.',
@@ -330,6 +332,7 @@ export const translations: Record<Language, AppTranslations> = {
       peerDiskFull: 'The other device ran out of space.',
       rateLimited: 'Too many requests in a row. Wait a minute and try again.',
       serverBusy: 'The server is full right now. It will retry automatically.',
+      aliasReplaced: 'Your alias was opened in another connection, so you have a new one here.',
       requestTimedOut: 'The request expired without an answer.',
       invalidOffer: 'The transfer was invalid and was rejected.',
       tooManyFiles: 'You can send up to 10,000 files at a time.',
