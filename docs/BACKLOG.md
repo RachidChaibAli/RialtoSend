@@ -20,6 +20,7 @@ Pending work, not yet specified. Start each item with an OpenSpec change. See [A
 - The instance disk is 64% used (2.5 GB free of 6.8 GB) after the first deployment; watch it.
 
 ## Features and debt
+- On mobile, make saving straight to Downloads the main action of the incoming-transfer prompt, and choosing a destination folder a secondary one. Picking a destination is not the usual pattern on phones, where files just go to Downloads. Today `IncomingTransferModal.tsx` opens the save dialog or folder picker wherever the browser supports it.
 - End-to-end integrity check per file (SHA-256 or CRC32).
 - Resume interrupted transfers. Received bytes now persist in OPFS and chunks carry their offset, so it needs a session that survives a drop, a `file_resume {offerId, fileId, offset}` message and a manifest of the offer in OPFS.
 - Send several files of a batch at once. The chunk header already names the file, so the receiver can write them in parallel.
