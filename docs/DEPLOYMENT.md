@@ -17,7 +17,7 @@ File data never passes through the server. A small instance is enough.
 ## Why it needs HTTPS and what "direct only" means
 
 - **HTTPS is mandatory.** The client only connects to `wss://<host>/ws`, and WebRTC, the File System Access API and the clipboard need a secure context. certbot obtains and renews a free Let's Encrypt certificate that every browser trusts. You do nothing beyond pointing the domain at the server.
-- **Direct P2P only.** There is no TURN relay. Two browsers connect only if their networks allow a direct route discovered through STUN. Expect failures between some networks (symmetric NAT, many mobile carriers, strict corporate firewalls). The app then reports that no direct connection is possible. Test with devices on different networks to see where it works.
+- **Direct P2P only.** There is no TURN relay. Two browsers connect only if their networks allow a direct route discovered through STUN. When one side is behind a symmetric NAT (many mobile carriers), the other side also tries ports close to the discovered ones, which works only if the carrier assigns ports in groups. Expect failures between some networks (symmetric NAT on both sides, random ports, strict corporate firewalls). The app then reports that no direct connection is possible. Test with devices on different networks to see where it works.
 - **Ports.** The server needs inbound TCP 80 (certificate challenge and redirect), and TCP 443 (HTTPS). WebRTC traffic flows between the browsers and never reaches the server.
 
 ## One-time setup

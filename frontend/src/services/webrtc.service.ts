@@ -2,6 +2,7 @@ import type { SignalBody } from '../types/signaling.types';
 import type { ControlMessage } from '../types/transfer.types';
 import { signalingService } from './signaling.service';
 import { parseControlMessage } from './controlMessage';
+import { PortPredictor } from './portPrediction';
 import { isDebugLoggingEnabled, logger } from '../utils/logger';
 
 // Listeners may be async; a rejection is logged by notifyListeners.
@@ -11,11 +12,13 @@ type ConnectionStateListener = (state: RTCPeerConnectionState) => void;
 type ErrorListener = (error: Error) => void;
 
 // Direct P2P only: STUN for discovery, never TURN (see openspec/specs/webrtc-channel).
+// One server per operator: a symmetric NAT only shows different ports to different IPs.
 const STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:openrelay.metered.ca:80' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.nextcloud.com:3478' },
+  { urls: 'stun:stun.sipgate.net:3478' },
+  { urls: 'stun:global.stun.twilio.com:3478' },
 ];
 
 // Send backpressure: pause above 512 KB buffered, resume when it drains to 256 KB.
@@ -92,6 +95,7 @@ export class WebRTCService {
   private dataChannel: RTCDataChannel | null = null;
   private drainResolve: (() => void) | null = null;
   private pendingCandidates: RTCIceCandidateInit[] = [];
+  private portPredictor = new PortPredictor();
 
   private controlListeners = new Set<ControlMessageListener>();
   private binaryListeners = new Set<BinaryChunkListener>();
@@ -263,7 +267,9 @@ export class WebRTCService {
     try {
       if (signal.signalType === 'ice-candidate') {
         if (pc.remoteDescription?.type) {
+          const predicted = this.portPredictor.predict(signal.payload);
           await pc.addIceCandidate(new RTCIceCandidate(signal.payload));
+          await this.addPredictedCandidates(pc, predicted);
         } else {
           this.pendingCandidates.push(signal.payload);
         }
@@ -295,11 +301,27 @@ export class WebRTCService {
   private async flushPendingCandidates(pc: RTCPeerConnection): Promise<void> {
     const queued = this.pendingCandidates;
     this.pendingCandidates = [];
+    const predicted = queued.flatMap((candidate) => this.portPredictor.predict(candidate));
     for (const candidate of queued) {
       try {
         await pc.addIceCandidate(new RTCIceCandidate(candidate));
       } catch (err) {
         logger.warn('[WebRTC] Failed to add queued ICE candidate:', err);
+      }
+    }
+    await this.addPredictedCandidates(pc, predicted);
+  }
+
+  private async addPredictedCandidates(pc: RTCPeerConnection, predicted: RTCIceCandidateInit[]): Promise<void> {
+    if (predicted.length === 0) return;
+    logger.debug(`[WebRTC] Remote NAT looks symmetric, trying ${predicted.length} nearby ports`);
+    for (const candidate of predicted) {
+      // The session may have been closed or replaced while waiting.
+      if (this.pc !== pc) return;
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch (err) {
+        logger.warn('[WebRTC] Failed to add predicted ICE candidate:', err);
       }
     }
   }
@@ -461,6 +483,7 @@ export class WebRTCService {
       this.pc = null;
     }
     this.pendingCandidates = [];
+    this.portPredictor = new PortPredictor();
   }
 }
 

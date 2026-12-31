@@ -77,6 +77,80 @@ describe('WebRTCService State Machine & Channels (FE-RTC)', () => {
         expect(url.toLowerCase()).toContain('stun:');
       }
     }
+
+    // Several hosts of one operator can share an IP, which hides a symmetric NAT.
+    const operators = config.iceServers!.map((server) => String(server.urls).split(':')[1].split('.').slice(-2).join('.'));
+    expect(operators.length).toBeGreaterThanOrEqual(3);
+    expect(new Set(operators).size).toBe(operators.length);
+  });
+
+  describe('port prediction for a symmetric remote NAT', () => {
+    const srflx = (port: number) => ({
+      candidate: `candidate:1 1 udp 1677729535 203.0.113.7 ${port} typ srflx raddr 0.0.0.0 rport 0`,
+      sdpMid: '0',
+      sdpMLineIndex: 0,
+    });
+    const receive = (port: number) =>
+      (service as any).handleRemoteSignal({ signalType: 'ice-candidate', payload: srflx(port) });
+    const receiveOffer = () =>
+      (service as any).handleRemoteSignal({ signalType: 'offer', payload: { type: 'offer', sdp: 'mock-sdp' } });
+
+    beforeEach(() => {
+      vi.spyOn(signalingService, 'send').mockImplementation(() => true);
+    });
+
+    it('FE-RTC-11: candidates received after the description add the nearby ports', async () => {
+      await service.startPair(false);
+      await receiveOffer();
+
+      await receive(50000);
+      expect(mockPc.iceCandidatesAdded).toEqual([srflx(50000)]);
+
+      await receive(51000);
+      expect(mockPc.iceCandidatesAdded[1]).toEqual(srflx(51000));
+      expect(mockPc.iceCandidatesAdded).toHaveLength(2 + 40);
+    });
+
+    it('FE-RTC-12: queued candidates are all added before the predicted ones', async () => {
+      await service.startPair(false);
+      await receive(50000);
+      await receive(51000);
+      expect(mockPc.addIceCandidate).not.toHaveBeenCalled();
+
+      await receiveOffer();
+
+      expect(mockPc.iceCandidatesAdded.slice(0, 2)).toEqual([srflx(50000), srflx(51000)]);
+      expect(mockPc.iceCandidatesAdded).toHaveLength(2 + 40);
+    });
+
+    it('FE-RTC-13: a rejected prediction is logged and the others are still added', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const onError = vi.fn();
+      service.onError(onError);
+      await service.startPair(false);
+      await receiveOffer();
+      await receive(50000);
+
+      const failure = new Error('refused');
+      mockPc.addIceCandidate.mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+      await receive(51000);
+
+      expect(warnSpy).toHaveBeenCalledWith('[WebRTC] Failed to add predicted ICE candidate:', failure);
+      expect(mockPc.addIceCandidate).toHaveBeenCalledTimes(2 + 40);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('FE-RTC-14: a new pair forgets the ports of the previous one', async () => {
+      await service.startPair(false);
+      await receiveOffer();
+      await receive(50000);
+
+      await service.startPair(false);
+      await receiveOffer();
+      await receive(51000);
+
+      expect(mockPc.iceCandidatesAdded).toEqual([srflx(51000)]);
+    });
   });
 
   it('FE-RTC-10: a rejected async message listener is logged and does not stop the other listeners', async () => {
