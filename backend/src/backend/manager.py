@@ -1,4 +1,5 @@
 import asyncio
+import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -47,6 +48,10 @@ class ClientSession:
     state: ClientState = ClientState.IDLE
     pending_peer_id: str | None = None
     paired_peer_id: str | None = None
+    # Returns this client to its pair on a later connection; set while paired
+    pair_token: str | None = field(default=None, repr=False)
+    # Set while the pair waits for this client to reconnect
+    hold_timer: asyncio.TimerHandle | None = None
     # Messages waiting to be written by `writer_task`, so a client that does not read never blocks a sender
     outbox: "asyncio.Queue[OutboundItem]" = field(default_factory=_outbox)
     writer_task: "asyncio.Task[None] | None" = None
@@ -56,6 +61,8 @@ class ClientSession:
     closed: bool = False
     # A connection may present an alias token only once
     alias_resume_used: bool = False
+    # A connection may present a pair token only once
+    pair_resume_used: bool = False
     # Last client message or pairing change
     last_activity: float = field(default_factory=time.monotonic)
     idle_timer: asyncio.TimerHandle | None = None
@@ -76,6 +83,22 @@ class ClientSession:
             self.pair_timer.cancel()
             self.pair_timer = None
 
+    @property
+    def is_held(self) -> bool:
+        """True while the client is away and its pair waits for it."""
+        return self.hold_timer is not None
+
+    def stop(self) -> None:
+        """Stops the timers and the writer: this session's connection is no longer used."""
+        self.closed = True
+        self.cancel_pair_timer()
+        self.cancel_idle_timer()
+        if self.hold_timer:
+            self.hold_timer.cancel()
+            self.hold_timer = None
+        if self.writer_task:
+            self.writer_task.cancel()
+
     def reset(self) -> None:
         """Reset session to idle state without any pending or active peer."""
         self.cancel_pair_timer()
@@ -83,13 +106,16 @@ class ClientSession:
         self.state = ClientState.IDLE
         self.pending_peer_id = None
         self.paired_peer_id = None
+        self.pair_token = None
 
-    def set_paired(self, peer_id: str) -> None:
-        """Transition session to paired state with given peer."""
+    def set_paired(self, peer_id: str) -> str:
+        """Transition session to paired state with given peer. Returns the token that resumes the pair."""
         self.cancel_pair_timer()
         self.state = ClientState.PAIRED
         self.paired_peer_id = peer_id
         self.pending_peer_id = None
+        self.pair_token = secrets.token_urlsafe(32)
+        return self.pair_token
 
     def set_pending(self, state: ClientState, peer_id: str) -> None:
         """Set a pending pairing state (incoming or outgoing)."""
@@ -126,6 +152,9 @@ class ConnectionManager:
 
     def get_by_id(self, session_id: str) -> ClientSession | None:
         return self.sessions.get(session_id)
+
+    def find_by_pair_token(self, token: str) -> ClientSession | None:
+        return next((s for s in self.sessions.values() if s.pair_token == token), None)
 
     def find_peer(self, target: str) -> ClientSession | None:
         """Find a peer session by session_id or case-insensitive display_name."""

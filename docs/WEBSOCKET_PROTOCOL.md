@@ -40,10 +40,13 @@ Sent to both peers when the target peer accepts the pairing request.
   "type": "pair_accepted",
   "peerId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
   "peerDisplayName": "Blue Mango#774105",
-  "initiator": true
+  "initiator": true,
+  "pairToken": "q7Lr2NcV9sXbTz4KjMh6WfYp1DgRe8UaHo3iBvCx5Zk"
 }
 ```
 *Note:* The peer with `"initiator": true` is responsible for creating the WebRTC SDP offer.
+
+`pairToken` returns this client to the pair after a lost connection (see `resume_pair`). Each client gets a different one, valid until the pair ends. It is a secret: keep it only in memory and never put it in a URL or a log.
 
 ### 2.4. `pair_rejected`
 Sent to the initiator if the target peer rejects the connection request. Also sent to the other party of a pending request when the requester sends `leave_pair` or disconnects (message `"Pairing request was cancelled"` or `"Peer disconnected while request was pending"`); in that case `fromSessionId` is the requester. Clients must not rely on `message` text: it is informational only.
@@ -77,7 +80,9 @@ Relayed WebRTC signaling message from the paired peer.
 - `"ice-candidate"`: ICE Candidate information
 
 ### 2.6. `peer_disconnected`
-Sent to a paired client when their partner disconnects or closes the tab.
+Sent to a paired client when the pair ends because the partner left, closed its tab, was closed by the server, or lost its connection and did not return in time.
+
+When a paired client loses its connection without a deliberate close, the server holds the pair for 60 seconds and says nothing to the partner. Close codes `1000` and `1001` (tab closed) from the client are deliberate; closes by the server for abuse also end the pair at once. During the hold, both clients are unavailable to other requesters. Signals sent to the absent client are lost.
 ```json
 {
   "type": "peer_disconnected",
@@ -102,9 +107,27 @@ Common error codes:
 - `INVALID_MESSAGE`: Malformed message payload or missing required fields.
 - `RATE_LIMITED`: More than 5 `request_pair` messages in a minute. The request was not forwarded and the client's state is unchanged.
 
+### 2.8. `pair_resumed`
+Sent to both clients of a pair when one of them returns with `resume_pair`. `peerId` is the partner's current session ID, which changes for the client that stayed.
+```json
+{
+  "type": "pair_resumed",
+  "peerId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+  "peerDisplayName": "Blue Mango#774105"
+}
+```
+
+### 2.9. `pair_resume_failed`
+Answers a `resume_pair` whose token is unknown or whose pair has ended. The connection stays `idle`, and the client can still send `resume_alias`.
+```json
+{
+  "type": "pair_resume_failed"
+}
+```
+
 ---
 
-## 2.8. Limits and close codes
+## 2.10. Limits and close codes
 
 The server closes a connection with one of these codes:
 
@@ -113,7 +136,7 @@ The server closes a connection with one of these codes:
 | `1008` (policy violation) | The client sent more than 30 messages per second on average (burst of 100), more than one invalid message per second (burst of 10), or left 256 server messages unread. |
 | `1009` (message too big) | A message was larger than 64 KiB (65536 bytes). It is not processed. |
 | `1013` (try again later) | The server already holds 2000 sessions. The socket is closed before `welcome`. |
-| `4001` (replaced) | Another connection recovered this connection's alias. The client must discard its token. |
+| `4001` (replaced) | Another connection recovered this connection's alias or resumed its pair. The client must discard its tokens. |
 | `4002` (idle) | The connection was `idle` for one hour without sending a message or changing pairing state. The client reconnects only while its tab is visible. |
 
 The server pings every connection every 20 seconds and drops one that does not answer within 20 seconds. Ping answers do not count as activity for `4002`.
@@ -183,5 +206,20 @@ Recovers the alias of an earlier connection. A client that holds a token sends i
 The server answers with a second `welcome`:
 - Valid token: it carries the recovered alias and the same token, whose 12-hour limit does not change. If another connection still holds the alias, that connection is closed with `4001`.
 - Unknown or expired token: it repeats the alias and token of the first `welcome`.
+
+It is accepted once per connection and only while `idle`; otherwise the server replies `INVALID_STATE`.
+
+If the server is holding a pair for that alias, recovering only the alias ends the pair.
+
+### 3.7. `resume_pair`
+Returns to a pair after a lost connection. A client that holds a pair token sends it as its first message, instead of `resume_alias`, and ignores the first `welcome`.
+```json
+{
+  "type": "resume_pair",
+  "token": "q7Lr2NcV9sXbTz4KjMh6WfYp1DgRe8UaHo3iBvCx5Zk"
+}
+```
+- Pair still held: the server answers with a second `welcome`, which carries the previous alias even if its token has expired, and sends `pair_resumed` to both clients. The pair token does not change. If the previous socket is still open, it is closed with `4001`.
+- Otherwise: the server answers `pair_resume_failed`.
 
 It is accepted once per connection and only while `idle`; otherwise the server replies `INVALID_STATE`.

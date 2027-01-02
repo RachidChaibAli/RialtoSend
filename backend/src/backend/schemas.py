@@ -40,6 +40,18 @@ class PairAcceptedMessage(BaseModel):
     peerId: str
     peerDisplayName: str
     initiator: bool
+    # Returns this client to the pair after a lost connection; must never be logged
+    pairToken: str
+
+
+class PairResumedMessage(BaseModel):
+    type: Literal["pair_resumed"] = "pair_resumed"
+    peerId: str
+    peerDisplayName: str
+
+
+class PairResumeFailedMessage(BaseModel):
+    type: Literal["pair_resume_failed"] = "pair_resume_failed"
 
 
 class PairRejectedMessage(BaseModel):
@@ -106,8 +118,13 @@ class ResumeAliasClientMessage(BaseModel):
     token: str = Field(min_length=1, max_length=100)
 
 
+class ResumePairClientMessage(BaseModel):
+    type: Literal["resume_pair"]
+    token: str = Field(min_length=1, max_length=100)
+
+
 ClientIncomingMessage = Annotated[
-    RequestPairClientMessage | AcceptPairClientMessage | RejectPairClientMessage | SignalClientMessage | LeavePairClientMessage | ResumeAliasClientMessage,
+    RequestPairClientMessage | AcceptPairClientMessage | RejectPairClientMessage | SignalClientMessage | LeavePairClientMessage | ResumeAliasClientMessage | ResumePairClientMessage,
     Field(discriminator="type"),
 ]
 

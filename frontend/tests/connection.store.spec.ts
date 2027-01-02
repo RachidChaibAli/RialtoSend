@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { useConnectionStore } from '../src/stores/useConnectionStore';
+import { useConnectionStore, WEBRTC_DISCONNECT_GRACE_MS } from '../src/stores/useConnectionStore';
 import { signalingService } from '../src/services/signaling.service';
 import { webrtcService } from '../src/services/webrtc.service';
 import { useTransferStore } from '../src/stores/useTransferStore';
@@ -93,7 +93,7 @@ describe('ConnectionStore (FE-CON)', () => {
 
   it('FE-CON-04: WebRTC failing before it ever connected leaves the pair with p2pFailed', () => {
     const sendSpy = vi.spyOn(signalingService, 'send').mockReturnValue(true);
-    emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#7741', initiator: true });
+    emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#7741', initiator: true, pairToken: 't' });
 
     emitWebrtcState('failed');
 
@@ -105,7 +105,7 @@ describe('ConnectionStore (FE-CON)', () => {
 
   it('FE-CON-05: WebRTC failing after it connected reports connectionLost', () => {
     vi.spyOn(signalingService, 'send').mockReturnValue(true);
-    emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#7741', initiator: true });
+    emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#7741', initiator: true, pairToken: 't' });
     emitWebrtcState('connected');
 
     emitWebrtcState('failed');
@@ -139,7 +139,7 @@ describe('ConnectionStore (FE-CON)', () => {
     ['WebRTC failed', () => emitWebrtcState('failed')],
   ])('FE-CON-09: on %s active transfers are failed and finished ones are kept', (_label, endPair) => {
     vi.spyOn(signalingService, 'send').mockReturnValue(true);
-    emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#7741', initiator: true });
+    emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#7741', initiator: true, pairToken: 't' });
     emitWebrtcState('connected');
     seedTransfers();
 
@@ -154,7 +154,7 @@ describe('ConnectionStore (FE-CON)', () => {
 
   it('FE-CON-06: a signaling error from WebRTC setup leaves the pair and reaches UI state', () => {
     vi.spyOn(signalingService, 'send').mockReturnValue(true);
-    emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#7741', initiator: false });
+    emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#7741', initiator: false, pairToken: 't' });
 
     emitWebrtcError(new Error('Invalid SDP'));
 
@@ -264,5 +264,136 @@ describe('ConnectionStore (FE-CON)', () => {
     dispose();
     change('visible');
     expect(reconnect).toHaveBeenCalledTimes(1);
+  });
+
+  describe('signaling lost while paired', () => {
+    let forgetPair: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      forgetPair = vi.spyOn(signalingService, 'forgetPair');
+      vi.spyOn(signalingService, 'send').mockReturnValue(false);
+      emitServerMessage({ type: 'welcome', sessionId: 'a', displayName: 'Red Fox#000001', aliasToken: 't' });
+      emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#774105', initiator: true, pairToken: 't' });
+      vi.mocked(webrtcService.close).mockClear();
+      forgetPair.mockClear();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      useTransferStore.getState().resetSessionTransfers(true);
+    });
+
+    function expectKept(): void {
+      const state = useConnectionStore.getState();
+      expect(state.pairState).toBe('paired');
+      expect(state.displayName).toBe('Red Fox#000001');
+      expect(useTransferStore.getState().transfers.active.status).toBe('transferring');
+      expect(webrtcService.close).not.toHaveBeenCalled();
+      expect(forgetPair).not.toHaveBeenCalled();
+    }
+
+    function expectEnded(error: string | null): void {
+      const state = useConnectionStore.getState();
+      expect(state.pairState).toBe('idle');
+      expect(state.error).toBe(error);
+      expect(webrtcService.close).toHaveBeenCalled();
+      expect(forgetPair).toHaveBeenCalled();
+    }
+
+    it.each([
+      [1006, null],
+      [1013, 'serverBusy'],
+    ])('FE-CON-16: close code %i keeps the pair and its transfers', (code, error) => {
+      emitWebrtcState('connected');
+      seedTransfers();
+
+      emitSocketClose(code);
+      emitSocketClose(code); // a failed retry
+
+      expectKept();
+      expect(useConnectionStore.getState().error).toBe(error);
+    });
+
+    it.each([
+      [1008, 'rateLimited'],
+      [1009, 'invalidMessage'],
+      [4001, 'aliasReplaced'],
+    ])('FE-CON-17: close code %i ends the pair', (code, error) => {
+      emitWebrtcState('connected');
+      seedTransfers();
+
+      emitSocketClose(code);
+
+      expectEnded(error);
+      expect(useTransferStore.getState().transfers.active.status).toBe('failed');
+    });
+
+    it('FE-CON-18: a drop during WebRTC setup ends the pair', () => {
+      emitWebrtcState('connecting');
+      emitSocketClose(1006);
+      expectEnded(null);
+    });
+
+    it('FE-CON-19: WebRTC may recover from the same drop within its grace period', () => {
+      vi.useFakeTimers();
+      emitWebrtcState('connected');
+      seedTransfers();
+      emitWebrtcState('disconnected');
+      emitSocketClose(1006);
+      emitWebrtcState('connected');
+      vi.advanceTimersByTime(60_000);
+      expectKept();
+    });
+
+    it('FE-CON-20: WebRTC lost while offline ends the pair, and failed retries keep the error', () => {
+      vi.useFakeTimers();
+      emitWebrtcState('connected');
+      emitSocketClose(1006);
+      emitWebrtcState('disconnected');
+      vi.advanceTimersByTime(WEBRTC_DISCONNECT_GRACE_MS);
+      expectEnded('connectionLost');
+
+      emitSocketClose(1006);
+      expect(useConnectionStore.getState().error).toBe('connectionLost');
+    });
+
+    it('FE-CON-21: leaving while offline forgets the pair', () => {
+      emitWebrtcState('connected');
+      emitSocketClose(1006);
+      useConnectionStore.getState().leavePair();
+      expectEnded(null);
+
+      // An answer already on its way does not bring the pair back
+      emitServerMessage({ type: 'pair_resumed', peerId: 'c', peerDisplayName: 'Blue Mango#774105' });
+      expect(useConnectionStore.getState().peerId).toBeNull();
+    });
+
+    it('FE-CON-22: pair_resumed updates the peer and keeps the transfers', () => {
+      emitWebrtcState('connected');
+      seedTransfers();
+      emitSocketClose(1006);
+      emitServerMessage({ type: 'pair_resumed', peerId: 'b2', peerDisplayName: 'Blue Mango#774105' });
+      expectKept();
+      expect(useConnectionStore.getState().peerId).toBe('b2');
+    });
+
+    it('FE-CON-23: pair_resume_failed ends the pair and fails the active transfers', () => {
+      emitWebrtcState('connected');
+      seedTransfers();
+      emitSocketClose(1006);
+      emitServerMessage({ type: 'pair_resume_failed' });
+      expectEnded('connectionLost');
+      expect(useTransferStore.getState().transfers.active.status).toBe('failed');
+      expect(useTransferStore.getState().transfers.done.status).toBe('completed');
+    });
+  });
+
+  it('FE-CON-24: the online event reconnects until cleanup', () => {
+    const available = vi.spyOn(signalingService, 'handleNetworkAvailable').mockImplementation(() => {});
+    window.dispatchEvent(new Event('online'));
+    expect(available).toHaveBeenCalledTimes(1);
+    dispose();
+    window.dispatchEvent(new Event('online'));
+    expect(available).toHaveBeenCalledTimes(1);
   });
 });

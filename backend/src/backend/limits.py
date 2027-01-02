@@ -21,6 +21,9 @@ PAIR_REQUEST_BURST = 5
 # A pending pairing request expires after this many seconds.
 PAIR_REQUEST_TIMEOUT_S = 60.0
 
+# A pair waits this long for a client that lost its connection.
+PAIR_HOLD_S = 60.0
+
 # Messages waiting to be written to one client before it counts as not reading.
 OUTBOUND_QUEUE_MAX = 256
 
@@ -45,6 +48,10 @@ CLOSE_MESSAGE_TOO_BIG = 1009
 CLOSE_TRY_AGAIN_LATER = 1013
 CLOSE_REPLACED = 4001
 CLOSE_IDLE = 4002
+
+# The client closed its socket on purpose: normal closure or tab closed.
+# Not 1005 (no code): uvicorn also reports it when the connection is lost without a close frame.
+DELIBERATE_CLOSE_CODES = frozenset({1000, 1001})
 
 
 class TokenBucket:

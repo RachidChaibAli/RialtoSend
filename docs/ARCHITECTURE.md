@@ -69,18 +69,21 @@ flowchart TD
     Outgoing -->|Tab Closed| Disconnected
     Incoming -->|Tab Closed| Disconnected
     Paired -->|Tab Closed| Disconnected
+    Paired -->|Connection lost| Held["paired, held<br>(Waiting for the client)"]
+    Held -->|resume_pair within 60 s| Paired
+    Held -->|60 s timeout / partner leaves| Disconnected
 ```
 
 ### State Descriptions:
 - **`idle`**: The client is online, waiting to pair or receive a request.
 - **`outgoing_request`**: The client has sent a pairing request to another peer and is waiting for their decision. The request expires after 60 seconds without an answer.
 - **`incoming_request`**: The client has an incoming request and must accept or reject.
-- **`paired`**: The two peers are mutually associated and can exchange WebRTC signaling messages (`offer`, `answer`, `ice-candidate`).
+- **`paired`**: The two peers are mutually associated and can exchange WebRTC signaling messages (`offer`, `answer`, `ice-candidate`). If one of them loses its connection, the server holds the pair for 60 seconds so that it can return.
 
 ---
 
 ### Alias recovery
-An alias stays reserved in memory for as long as a connection holds it and for one hour after that connection closes. It can be recovered for at most 12 hours from when it was assigned: an alias is temporary and belongs to nobody. When a suspended or reloaded tab reconnects, it presents its token and gets the same alias back. The pairing is not recovered.
+An alias stays reserved in memory for as long as a connection holds it and for one hour after that connection closes. It can be recovered for at most 12 hours from when it was assigned: an alias is temporary and belongs to nobody. When a suspended or reloaded tab reconnects, it presents its token and gets the same alias back. Its pairing is recovered only with a pair token, as described below.
 
 ```mermaid
 sequenceDiagram
@@ -92,6 +95,27 @@ sequenceDiagram
     Note over S: Closes an older connection that holds the alias (4001)
     S-->>A: welcome { displayName: recovered alias, aliasToken: same token }
 ```
+
+### Pair recovery
+File bytes do not pass through the server, so losing the WebSocket does not have to stop a transfer. The client keeps its direct connection and returns to the pair with the token it received in `pair_accepted`. The token is kept only in memory: a reloaded page has lost its direct connection and cannot return.
+
+```mermaid
+sequenceDiagram
+    participant A as Client A
+    participant S as FastAPI Backend (WS)
+    participant B as Client B
+    Note over A,B: The direct connection and its transfers continue
+    A--xS: Connection lost
+    Note over S: Holds the pair for 60 s
+    A->>S: Connect WebSocket
+    S-->>A: welcome { displayName: temporary alias }
+    A->>S: resume_pair { token: pair token }
+    S-->>A: welcome { displayName: previous alias }
+    S-->>A: pair_resumed { peerId: B }
+    S-->>B: pair_resumed { peerId: new session of A }
+```
+
+If the direct connection is also lost for more than 6 seconds, the pair ends.
 
 ---
 
@@ -135,6 +159,6 @@ sequenceDiagram
 1. **No Data Retention:** File payloads never reach the server.
 2. **End-to-End Encryption:** WebRTC Data Channels enforce DTLS (Datagram Transport Layer Security) encryption out of the box.
 3. **Explicit Consent:** A connection is never established automatically; target peers must explicitly click "Accept" before any signaling or data transfer starts.
-4. **Instant Teardown:** Disconnecting the WebSocket immediately unpairs the peer and notifies the partner, preventing stale sessions. An unpaired connection without activity is closed after one hour.
-5. **Alias Ownership:** Knowing an alias is not enough to take it: recovering it needs the random token that only its owner received.
+4. **Instant Teardown:** Leaving or closing the tab immediately unpairs the peer and notifies the partner. A lost connection holds the pair for at most 60 seconds, which prevents stale sessions. An unpaired connection without activity is closed after one hour.
+5. **Alias Ownership:** Knowing an alias is not enough to take it: recovering it needs the random token that only its owner received. The same applies to returning to a pair.
 

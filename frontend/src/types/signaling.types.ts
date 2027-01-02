@@ -5,6 +5,8 @@ export type ServerMessageType =
   | 'incoming_request'
   | 'pair_accepted'
   | 'pair_rejected'
+  | 'pair_resumed'
+  | 'pair_resume_failed'
   | 'signal'
   | 'peer_disconnected'
   | 'error';
@@ -37,6 +39,19 @@ export interface PairAcceptedServerMessage {
   peerId: string;
   peerDisplayName: string;
   initiator: boolean;
+  /** Returns this client to the pair after a lost connection. Must never be logged. */
+  pairToken: string;
+}
+
+/** Sent to both clients of a pair when one of them returns; `peerId` may have changed. */
+export interface PairResumedServerMessage {
+  type: 'pair_resumed';
+  peerId: string;
+  peerDisplayName: string;
+}
+
+export interface PairResumeFailedServerMessage {
+  type: 'pair_resume_failed';
 }
 
 export interface PairRejectedServerMessage {
@@ -68,6 +83,8 @@ export type ServerMessage =
   | IncomingRequestServerMessage
   | PairAcceptedServerMessage
   | PairRejectedServerMessage
+  | PairResumedServerMessage
+  | PairResumeFailedServerMessage
   | SignalServerMessage
   | PeerDisconnectedServerMessage
   | ErrorServerMessage;
@@ -102,13 +119,20 @@ export interface ResumeAliasClientMessage {
   token: string;
 }
 
+/** Sent instead of `resume_alias` to return to a pair: a success also recovers the alias. */
+export interface ResumePairClientMessage {
+  type: 'resume_pair';
+  token: string;
+}
+
 export type ClientMessage =
   | RequestPairClientMessage
   | AcceptPairClientMessage
   | RejectPairClientMessage
   | SignalClientMessage
   | LeavePairClientMessage
-  | ResumeAliasClientMessage;
+  | ResumeAliasClientMessage
+  | ResumePairClientMessage;
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected';
 export type PairState = 'idle' | 'outgoing_request' | 'incoming_request' | 'paired';

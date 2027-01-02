@@ -23,10 +23,13 @@ from backend.schemas import (
     LeavePairClientMessage,
     PairAcceptedMessage,
     PairRejectedMessage,
+    PairResumedMessage,
+    PairResumeFailedMessage,
     PeerDisconnectedMessage,
     RejectPairClientMessage,
     RequestPairClientMessage,
     ResumeAliasClientMessage,
+    ResumePairClientMessage,
     SignalClientMessage,
     SignalMessage,
     WelcomeMessage,
@@ -142,27 +145,51 @@ async def send_error(session: ClientSession, code: ErrorCode, message: str) -> N
     await send_to(session, err.model_dump())
 
 
+def hold_pair(session: ClientSession, close_code: int) -> bool:
+    """Keeps the pair of a client that lost its connection, for a limited time. Returns False if it must end."""
+    if session.closed or session.state != ClientState.PAIRED or close_code in limits.DELIBERATE_CLOSE_CODES:
+        return False
+    session.stop()
+    manager.aliases.release(session.alias_token)
+    session.hold_timer = asyncio.get_running_loop().call_later(
+        limits.PAIR_HOLD_S,
+        lambda: spawn(handle_disconnect(session.session_id)),
+    )
+    logger.info(
+        "Client %s (%s) lost its connection (code %d); holding its pair",
+        session.display_name,
+        session.session_id,
+        close_code,
+    )
+    return True
+
+
+async def release_partner(partner: ClientSession, message: str) -> None:
+    """Ends the pair for the other side: a connected client returns to idle, an absent one is removed."""
+    if partner.is_held:
+        manager.unregister(partner.session_id)
+        partner.stop()
+        logger.info("Removed absent partner %s (%s)", partner.display_name, partner.session_id)
+        return
+    partner.reset()
+    logger.info("Notifying partner %s (%s) that the pair ended", partner.display_name, partner.session_id)
+    await send_to(partner, PeerDisconnectedMessage(message=message).model_dump())
+
+
 async def handle_disconnect(session_id: str) -> None:
     session = manager.unregister(session_id)
     if not session:
         return
 
-    session.closed = True
+    session.stop()
     manager.aliases.release(session.alias_token)
-    session.cancel_pair_timer()
-    session.cancel_idle_timer()
-    if session.writer_task:
-        session.writer_task.cancel()
     logger.info("Client disconnected: %s (%s)", session.display_name, session.session_id)
 
     # Notify active partner if paired
     if session.paired_peer_id:
         partner = manager.get_by_id(session.paired_peer_id)
         if partner:
-            partner.reset()
-            logger.info("Notifying partner %s (%s) of disconnection", partner.display_name, partner.session_id)
-            disc = PeerDisconnectedMessage(message="Your peer has disconnected")
-            await send_to(partner, disc.model_dump())
+            await release_partner(partner, "Your peer has disconnected")
 
     # Cancel pending request if in negotiation
     elif session.pending_peer_id:
@@ -238,6 +265,42 @@ async def handle_resume_alias(session: ClientSession, msg: ResumeAliasClientMess
         session.alias_token = msg.token
         logger.info("Session %s recovered alias %s", session.session_id, alias)
     await send_welcome(session)
+
+
+async def handle_resume_pair(session: ClientSession, msg: ResumePairClientMessage) -> None:
+    if session.state != ClientState.IDLE or session.pair_resume_used:
+        await send_error(session, ErrorCode.INVALID_STATE, "A pair can be resumed only once, before pairing")
+        return
+    session.pair_resume_used = True
+
+    previous = manager.find_by_pair_token(msg.token)
+    partner = manager.get_by_id(previous.paired_peer_id) if previous and previous.paired_peer_id else None
+    if not previous or not partner:
+        logger.info("Session %s presented a token of no current pair", session.session_id)
+        await send_to(session, PairResumeFailedMessage().model_dump())
+        return
+
+    # Unregistered before the rename, so its later cleanup cannot remove the alias or end the pair
+    manager.unregister(previous.session_id)
+    was_connected = not previous.is_held
+    previous.stop()
+    if was_connected:
+        spawn(close_quietly(previous.websocket, limits.CLOSE_REPLACED))
+
+    manager.aliases.forget(session.display_name)
+    manager.rename(session, previous.display_name)
+    manager.aliases.hold(previous.alias_token)
+    session.alias_token = previous.alias_token
+    session.set_paired(partner.session_id)
+    # The same token: the client may drop again before it reads this answer
+    session.pair_token = previous.pair_token
+    partner.paired_peer_id = session.session_id
+    logger.info("Session %s resumed the pair of %s (%s)", session.session_id, session.display_name, previous.session_id)
+
+    await send_welcome(session)
+    for member, peer in ((session, partner), (partner, session)):
+        resumed = PairResumedMessage(peerId=peer.session_id, peerDisplayName=peer.display_name)
+        await send_to(member, resumed.model_dump())
 
 
 async def expire_pair_request(requester_id: str, target_id: str) -> None:
@@ -323,8 +386,8 @@ async def handle_accept_pair(session: ClientSession, msg: AcceptPairClientMessag
         return
 
     # Pair both peers
-    session.set_paired(initiator.session_id)
-    initiator.set_paired(session.session_id)
+    session_token = session.set_paired(initiator.session_id)
+    initiator_token = initiator.set_paired(session.session_id)
     logger.info("Successfully paired %s <--> %s", session.display_name, initiator.display_name)
 
     # Notify initiator (initiator: True)
@@ -332,6 +395,7 @@ async def handle_accept_pair(session: ClientSession, msg: AcceptPairClientMessag
         peerId=session.session_id,
         peerDisplayName=session.display_name,
         initiator=True,
+        pairToken=initiator_token,
     )
     await send_to(initiator, init_msg.model_dump())
 
@@ -340,6 +404,7 @@ async def handle_accept_pair(session: ClientSession, msg: AcceptPairClientMessag
         peerId=initiator.session_id,
         peerDisplayName=initiator.display_name,
         initiator=False,
+        pairToken=session_token,
     )
     await send_to(session, target_msg.model_dump())
 
@@ -388,10 +453,7 @@ async def handle_leave_pair(session: ClientSession) -> None:
         partner = manager.get_by_id(session.paired_peer_id)
         session.reset()
         if partner:
-            partner.reset()
-            logger.info("Notifying partner %s (%s) that peer left", partner.display_name, partner.session_id)
-            disc = PeerDisconnectedMessage(message="Your peer left the session")
-            await send_to(partner, disc.model_dump())
+            await release_partner(partner, "Your peer left the session")
     elif session.pending_peer_id:
         partner = manager.get_by_id(session.pending_peer_id)
         session.reset()
@@ -458,6 +520,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
     await send_welcome(session)
 
+    held = False
     try:
         while not session.closed:
             text_data = await websocket.receive_text()
@@ -515,14 +578,17 @@ async def websocket_endpoint(websocket: WebSocket):
                     await handle_leave_pair(session)
                 case ResumeAliasClientMessage():
                     await handle_resume_alias(session, message)
+                case ResumePairClientMessage():
+                    await handle_resume_pair(session, message)
 
-    except WebSocketDisconnect:
-        pass
+    except WebSocketDisconnect as err:
+        held = hold_pair(session, err.code)
     except Exception:
         logger.exception("Unexpected error in websocket handler for session %s", session_id)
     finally:
         try:
-            await handle_disconnect(session_id)
+            if not held:
+                await handle_disconnect(session_id)
         except Exception:
             logger.exception("Error during disconnect cleanup for session %s", session_id)
 

@@ -28,6 +28,9 @@ const CLOSE_CODE_ERROR_KEYS: Partial<Record<number, ConnectionErrorKey>> = {
   4001: 'aliasReplaced',
 };
 
+/** Closes after which the server no longer holds the pair. */
+const PAIR_ENDING_CLOSE_CODES: readonly number[] = [1008, 1009, 4001];
+
 interface ConnectionStore {
   connectionState: ConnectionState;
   pairState: PairState;
@@ -60,6 +63,7 @@ const UNPAIRED_STATE = {
 export const useConnectionStore = create<ConnectionStore>((set, get) => {
   /** Tears down WebRTC, fails active transfers (keeping the history) and returns to idle, optionally showing an error. */
   const dropPair = (error: ConnectionErrorKey | null) => {
+    signalingService.forgetPair();
     webrtcService.close();
     useTransferStore.getState().resetSessionTransfers(false);
     set({ ...UNPAIRED_STATE, error });
@@ -98,17 +102,28 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
 
       // Set by the close event, which arrives just before the `disconnected` status.
       let closeError: ConnectionErrorKey | null = null;
+      let closeEndsPair = false;
       const unsubClose = signalingService.onClose((code) => {
         closeError = CLOSE_CODE_ERROR_KEYS[code] ?? null;
+        closeEndsPair = PAIR_ENDING_CLOSE_CODES.includes(code);
         if (closeError) logger.warn(`[Connection] Server closed the connection with code ${code}`);
       });
 
       const unsubStatus = signalingService.onStatusChange((state) => {
         set({ connectionState: state });
         if (state === 'disconnected') {
+          const { pairState, error } = get();
+          if (pairState === 'paired' && webrtcEverConnected && !closeEndsPair) {
+            // The direct connection does not need the socket, and the server holds the pair for a while.
+            logger.warn('[Connection] Signaling lost; keeping the pair until the connection returns');
+            if (closeError) set({ error: closeError });
+            closeError = null;
+            return;
+          }
           // The server drops our session with the socket; local pair state is stale.
           clearGraceTimer();
-          dropPair(closeError);
+          // A failed retry must not hide why an earlier pair ended.
+          dropPair(closeError ?? (pairState === 'idle' ? error : null));
           closeError = null;
           set({ sessionId: null, displayName: null });
         } else if (state === 'connected' && get().error === 'serverBusy') {
@@ -145,6 +160,20 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
             webrtcService.startPair(msg.initiator).catch(() => {
               // Already reported through webrtcService.onError.
             });
+            break;
+
+          case 'pair_resumed':
+            // The user may have left while the answer was on its way.
+            if (get().pairState !== 'paired') break;
+            logger.info('[Connection] Pair resumed');
+            set({ peerId: msg.peerId, peerDisplayName: msg.peerDisplayName });
+            break;
+
+          case 'pair_resume_failed':
+            if (get().pairState !== 'paired') break;
+            logger.warn('[Connection] The server no longer holds the pair');
+            clearGraceTimer();
+            dropPair('connectionLost');
             break;
 
           case 'pair_rejected': {
@@ -216,11 +245,15 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
       };
       document.addEventListener('visibilitychange', onVisibilityChange);
 
+      const onOnline = () => signalingService.handleNetworkAvailable();
+      window.addEventListener('online', onOnline);
+
       signalingService.connect();
 
       return () => {
         clearGraceTimer();
         document.removeEventListener('visibilitychange', onVisibilityChange);
+        window.removeEventListener('online', onOnline);
         unsubClose();
         unsubStatus();
         unsubMsg();
