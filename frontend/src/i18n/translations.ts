@@ -11,6 +11,7 @@ export interface AppTranslations {
     readonly languageLabel: string;
     readonly p2pActive: string;
     readonly p2pConnecting: string;
+    readonly p2pReconnecting: string;
     readonly notPaired: string;
   };
   readonly identity: {
@@ -36,6 +37,8 @@ export interface AppTranslations {
     readonly cancelRequest: string;
     readonly connectedWith: string;
     readonly settingUpConnection: string;
+    readonly reconnecting: string;
+    readonly reconnectingHint: string;
     readonly disconnectButton: string;
   };
   readonly incomingPair: {
@@ -91,6 +94,7 @@ export interface AppTranslations {
     readonly statusFailed: string;
     readonly statusSaving: string;
     readonly statusQueued: string;
+    readonly statusPaused: string;
     /** `{done}` and `{total}` are formatted sizes. */
     readonly bytesProgress: string;
     /** `{time}` is a formatted duration. */
@@ -120,6 +124,7 @@ export interface AppTranslations {
     readonly requestTimedOut: string;
     readonly invalidOffer: string;
     readonly tooManyFiles: string;
+    readonly fileUnreadable: string;
   };
 }
 
@@ -130,6 +135,7 @@ export const translations: Record<Language, AppTranslations> = {
       languageLabel: 'Idioma',
       p2pActive: 'Conexión directa activa',
       p2pConnecting: 'Conectando…',
+      p2pReconnecting: 'Reconectando…',
       notPaired: 'Sin emparejar',
     },
     identity: {
@@ -155,6 +161,8 @@ export const translations: Record<Language, AppTranslations> = {
       cancelRequest: 'Cancelar',
       connectedWith: 'Conectado con',
       settingUpConnection: 'Estableciendo conexión directa…',
+      reconnecting: 'Reconectando…',
+      reconnectingHint: 'Las transferencias continuarán cuando vuelva la conexión.',
       disconnectButton: 'Desconectar',
     },
     incomingPair: {
@@ -203,6 +211,7 @@ export const translations: Record<Language, AppTranslations> = {
       statusFailed: 'Error',
       statusSaving: 'Guardando…',
       statusQueued: 'En cola',
+      statusPaused: 'En pausa',
       bytesProgress: '{done} de {total}',
       timeLeft: 'quedan {time}',
       cancel: 'Cancelar {name}',
@@ -229,6 +238,7 @@ export const translations: Record<Language, AppTranslations> = {
       requestTimedOut: 'La solicitud caducó sin respuesta.',
       invalidOffer: 'El envío no es válido y se ha rechazado.',
       tooManyFiles: 'Puedes enviar hasta 10 000 archivos a la vez.',
+      fileUnreadable: 'No se pudo leer el archivo. Comprueba que no se ha movido ni modificado y envíalo de nuevo.',
     },
   },
   en: {
@@ -237,6 +247,7 @@ export const translations: Record<Language, AppTranslations> = {
       languageLabel: 'Language',
       p2pActive: 'Direct connection active',
       p2pConnecting: 'Connecting…',
+      p2pReconnecting: 'Reconnecting…',
       notPaired: 'Not paired',
     },
     identity: {
@@ -262,6 +273,8 @@ export const translations: Record<Language, AppTranslations> = {
       cancelRequest: 'Cancel',
       connectedWith: 'Connected to',
       settingUpConnection: 'Setting up direct connection…',
+      reconnecting: 'Reconnecting…',
+      reconnectingHint: 'Transfers will continue when the connection returns.',
       disconnectButton: 'Disconnect',
     },
     incomingPair: {
@@ -310,6 +323,7 @@ export const translations: Record<Language, AppTranslations> = {
       statusFailed: 'Failed',
       statusSaving: 'Saving…',
       statusQueued: 'Queued',
+      statusPaused: 'Paused',
       bytesProgress: '{done} of {total}',
       timeLeft: '{time} left',
       cancel: 'Cancel {name}',
@@ -336,6 +350,7 @@ export const translations: Record<Language, AppTranslations> = {
       requestTimedOut: 'The request expired without an answer.',
       invalidOffer: 'The transfer was invalid and was rejected.',
       tooManyFiles: 'You can send up to 10,000 files at a time.',
+      fileUnreadable: 'Could not read the file. Check that it was not moved or changed, then send it again.',
     },
   },
 };

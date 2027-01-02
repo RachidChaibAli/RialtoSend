@@ -9,8 +9,16 @@ import { logger } from '../utils/logger';
 /** Key into the `errors` translations. Stored instead of text so the UI language can change later. */
 export type ConnectionErrorKey = keyof AppTranslations['errors'];
 
-/** How long a `disconnected` WebRTC connection may take to recover before the pair is dropped. */
+/** How long a `disconnected` WebRTC connection may take to recover by itself before it is rebuilt. */
 export const WEBRTC_DISCONNECT_GRACE_MS = 6000;
+/** How long the recovery of a lost connection may last before the pair is dropped. */
+export const RECOVERY_TIMEOUT_MS = 60000;
+/** How long one attempt may take to connect before the initiator starts another. */
+export const RECOVERY_ATTEMPT_MS = 10000;
+/** How long a recovery waits for a sign of life on the signaling socket before replacing it. */
+export const RECOVERY_SILENCE_MS = 10000;
+/** An interruption shorter than this is not shown, so the notice does not flash. */
+export const RECONNECTING_NOTICE_DELAY_MS = 1000;
 
 const SERVER_ERROR_KEYS: Record<ErrorCode, ConnectionErrorKey> = {
   PEER_UNAVAILABLE: 'peerUnavailable',
@@ -41,6 +49,10 @@ interface ConnectionStore {
   incomingRequest: { fromSessionId: string; fromDisplayName: string } | null;
   error: ConnectionErrorKey | null;
   webrtcState: RTCPeerConnectionState;
+  /** An established direct connection is interrupted, until it recovers or the pair ends. */
+  reconnecting: boolean;
+  /** `reconnecting` has lasted long enough to show it. */
+  showReconnecting: boolean;
 
   // Actions
   init: () => () => void;
@@ -58,15 +70,110 @@ const UNPAIRED_STATE = {
   peerDisplayName: null,
   incomingRequest: null,
   webrtcState: 'new',
+  reconnecting: false,
+  showReconnecting: false,
 } as const satisfies Partial<ConnectionStore>;
 
+type Timer = ReturnType<typeof setTimeout>;
+
+/** The timers of a recovery in progress. */
+interface Recovery {
+  limit: Timer;
+  silence: Timer;
+  /** Initiator only. */
+  attempt?: Timer;
+}
+
 export const useConnectionStore = create<ConnectionStore>((set, get) => {
+  let isInitiator = false;
+  // Distinguishes "never connected" (no direct route) from "connection lost".
+  let webrtcEverConnected = false;
+  let graceTimer: Timer | undefined;
+  let noticeTimer: Timer | undefined;
+  let recovery: Recovery | null = null;
+
+  const clearGraceTimer = () => {
+    clearTimeout(graceTimer);
+    graceTimer = undefined;
+  };
+
+  /** Stops the grace period and the recovery, whatever their outcome. */
+  const stopRecovery = () => {
+    clearGraceTimer();
+    clearTimeout(noticeTimer);
+    noticeTimer = undefined;
+    if (recovery) {
+      clearTimeout(recovery.limit);
+      clearTimeout(recovery.silence);
+      clearTimeout(recovery.attempt);
+      recovery = null;
+    }
+  };
+
   /** Tears down WebRTC, fails active transfers (keeping the history) and returns to idle, optionally showing an error. */
   const dropPair = (error: ConnectionErrorKey | null) => {
+    stopRecovery();
     signalingService.forgetPair();
     webrtcService.close();
     useTransferStore.getState().resetSessionTransfers(false);
     set({ ...UNPAIRED_STATE, error });
+  };
+
+  /** Leaves the pair on the server too, for failures detected on this side. */
+  const abandonPair = (error: ConnectionErrorKey) => {
+    if (get().pairState !== 'paired') return;
+    signalingService.send({ type: 'leave_pair' });
+    dropPair(error);
+  };
+
+  const markReconnecting = () => {
+    if (get().reconnecting) return;
+    set({ reconnecting: true });
+    noticeTimer = setTimeout(() => set({ showReconnecting: true }), RECONNECTING_NOTICE_DELAY_MS);
+  };
+
+  /** Initiator only: replaces the connection, and keeps doing so until an attempt connects. */
+  const startAttempt = () => {
+    if (!recovery) return;
+    clearTimeout(recovery.attempt);
+    recovery.attempt = setTimeout(startAttempt, RECOVERY_ATTEMPT_MS);
+    // Without a socket the offer would be lost; `pair_resumed` starts the attempt.
+    if (get().connectionState !== 'connected') return;
+    webrtcService.reconnect().catch(() => {
+      // Already reported through webrtcService.onError.
+    });
+  };
+
+  /** Keeps the pair and rebuilds its lost connection. `isReplaced`: the peer's offer has already started a new one. */
+  const beginRecovery = (isReplaced = false) => {
+    if (recovery || get().pairState !== 'paired') return;
+    logger.warn('[Connection] Direct connection lost, rebuilding it');
+    clearGraceTimer();
+    markReconnecting();
+    set({ webrtcState: 'disconnected' });
+    useTransferStore.getState().pauseTransfers();
+    recovery = {
+      limit: setTimeout(() => {
+        logger.error('[Connection] The direct connection did not recover, leaving the pair');
+        abandonPair('connectionLost');
+      }, RECOVERY_TIMEOUT_MS),
+      silence: setTimeout(() => signalingService.replaceSocket(), RECOVERY_SILENCE_MS),
+    };
+    if (!isReplaced) webrtcService.closeConnection();
+    if (isInitiator) startAttempt();
+  };
+
+  /** The connection, or the current attempt to rebuild it, cannot be used any more. */
+  const handleConnectionFailure = () => {
+    if (!webrtcEverConnected) {
+      abandonPair('p2pFailed');
+    } else if (!recovery) {
+      beginRecovery();
+    } else if (isInitiator) {
+      startAttempt();
+    } else {
+      webrtcService.closeConnection();
+    }
   };
 
   return {
@@ -79,27 +186,10 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
     incomingRequest: null,
     error: null,
     webrtcState: 'new',
+    reconnecting: false,
+    showReconnecting: false,
 
     init: () => {
-      let disconnectGraceTimer: number | null = null;
-      // Distinguishes "never connected" (no direct route) from "connection lost".
-      let webrtcEverConnected = false;
-
-      const clearGraceTimer = () => {
-        if (disconnectGraceTimer) {
-          window.clearTimeout(disconnectGraceTimer);
-          disconnectGraceTimer = null;
-        }
-      };
-
-      /** Leaves the pair on the server too, for failures detected on this side. */
-      const abandonPair = (error: ConnectionErrorKey) => {
-        clearGraceTimer();
-        if (get().pairState !== 'paired') return;
-        signalingService.send({ type: 'leave_pair' });
-        dropPair(error);
-      };
-
       // Set by the close event, which arrives just before the `disconnected` status.
       let closeError: ConnectionErrorKey | null = null;
       let closeEndsPair = false;
@@ -121,7 +211,6 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
             return;
           }
           // The server drops our session with the socket; local pair state is stale.
-          clearGraceTimer();
           // A failed retry must not hide why an earlier pair ended.
           dropPair(closeError ?? (pairState === 'idle' ? error : null));
           closeError = null;
@@ -148,6 +237,8 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
             break;
 
           case 'pair_accepted':
+            stopRecovery();
+            isInitiator = msg.initiator;
             webrtcEverConnected = false;
             set({
               pairState: 'paired',
@@ -156,6 +247,8 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
               incomingRequest: null,
               error: null,
               webrtcState: 'new',
+              reconnecting: false,
+              showReconnecting: false,
             });
             webrtcService.startPair(msg.initiator).catch(() => {
               // Already reported through webrtcService.onError.
@@ -167,12 +260,26 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
             if (get().pairState !== 'paired') break;
             logger.info('[Connection] Pair resumed');
             set({ peerId: msg.peerId, peerDisplayName: msg.peerDisplayName });
+            if (recovery) {
+              clearTimeout(recovery.silence);
+              if (isInitiator) startAttempt();
+            } else if (graceTimer) {
+              handleConnectionFailure();
+            }
+            break;
+
+          case 'signal':
+            if (recovery) {
+              clearTimeout(recovery.silence);
+            } else if (msg.signalType === 'offer' && webrtcEverConnected) {
+              // The peer noticed the loss first. The WebRTC service replaces the connection for every offer.
+              beginRecovery(true);
+            }
             break;
 
           case 'pair_resume_failed':
             if (get().pairState !== 'paired') break;
             logger.warn('[Connection] The server no longer holds the pair');
-            clearGraceTimer();
             dropPair('connectionLost');
             break;
 
@@ -190,7 +297,6 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
           }
 
           case 'peer_disconnected':
-            clearGraceTimer();
             dropPair('peerDisconnected');
             break;
 
@@ -198,10 +304,10 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
             logger.warn(`[Connection] Server error ${msg.code}: ${msg.message}`);
             const error = SERVER_ERROR_KEYS[msg.code] ?? 'genericError';
             const { pairState } = get();
-            if (pairState === 'paired' && msg.code === 'NOT_PAIRED') {
+            if (msg.code === 'NOT_PAIRED') {
               // The server no longer considers us paired: align with it.
-              clearGraceTimer();
-              dropPair(error);
+              // Otherwise it answers a signal sent just before the pair ended, whose reason is already shown.
+              if (pairState === 'paired') dropPair(error);
             } else if (pairState === 'outgoing_request' || pairState === 'incoming_request') {
               // The request failed on the server, which reset our session to idle.
               set({ pairState: 'idle', incomingRequest: null, error });
@@ -213,29 +319,42 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
         }
       });
 
-      const unsubWebrtcError = webrtcService.onError(() => abandonPair('p2pFailed'));
+      const unsubWebrtcError = webrtcService.onError((error) => {
+        if (recovery) {
+          // Only this attempt is lost; the attempt timer starts the next one.
+          logger.warn('[Connection] Connection attempt failed:', error);
+        } else {
+          abandonPair('p2pFailed');
+        }
+      });
+
+      const unsubChannels = webrtcService.onChannelsClosed(() => {
+        // Before the first connection, the connection state reports the failure.
+        if (webrtcEverConnected) handleConnectionFailure();
+      });
 
       const unsubState = webrtcService.onStateChange((state) => {
         set({ webrtcState: state });
 
         if (state === 'connected') {
           webrtcEverConnected = true;
-          clearGraceTimer();
+          stopRecovery();
+          set({ reconnecting: false, showReconnecting: false });
           void webrtcService.getConnectionDiagnostics().then((diag) => {
             logger.info('[Connection] WebRTC connected:', diag?.icePair);
           });
         } else if (state === 'disconnected') {
-          if (!disconnectGraceTimer) {
+          if (!graceTimer && !recovery) {
             logger.warn(`[Connection] WebRTC disconnected, waiting ${WEBRTC_DISCONNECT_GRACE_MS}ms for recovery`);
-            disconnectGraceTimer = window.setTimeout(() => {
-              disconnectGraceTimer = null;
-              logger.error('[Connection] WebRTC did not recover, leaving the pair');
-              abandonPair('connectionLost');
+            if (webrtcEverConnected) markReconnecting();
+            graceTimer = setTimeout(() => {
+              graceTimer = undefined;
+              handleConnectionFailure();
             }, WEBRTC_DISCONNECT_GRACE_MS);
           }
         } else if (state === 'failed') {
           logger.error('[Connection] WebRTC connection failed');
-          abandonPair(webrtcEverConnected ? 'connectionLost' : 'p2pFailed');
+          handleConnectionFailure();
         }
       });
 
@@ -251,13 +370,14 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => {
       signalingService.connect();
 
       return () => {
-        clearGraceTimer();
+        stopRecovery();
         document.removeEventListener('visibilitychange', onVisibilityChange);
         window.removeEventListener('online', onOnline);
         unsubClose();
         unsubStatus();
         unsubMsg();
         unsubWebrtcError();
+        unsubChannels();
         unsubState();
       };
     },

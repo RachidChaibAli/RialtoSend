@@ -115,7 +115,30 @@ sequenceDiagram
     S-->>B: pair_resumed { peerId: new session of A }
 ```
 
-If the direct connection is also lost for more than 6 seconds, the pair ends.
+### Direct connection recovery
+When an established direct connection is lost, the clients keep the pair and build a new connection. A connection that was never established still ends the pair.
+
+- **Loss:** the connection stays `disconnected` for 6 seconds, becomes `failed`, or one of its channels closes. `pair_resumed` during those 6 seconds also counts.
+- **Attempts:** the initiator sends an offer at once, and again every 10 seconds, when an attempt fails, or when `pair_resumed` arrives. It sends nothing while its own socket is down. The other client closes its connection and waits for an offer.
+- **Dead socket:** a client that gets neither a signal nor `pair_resumed` in the first 10 seconds replaces its socket and resumes the pair on the new one, once per recovery.
+- **Limit:** after 60 seconds without a connection, the client leaves the pair.
+
+Transfers pause meanwhile. When both channels of the new connection are open, each sender settles its offer with the receiver:
+
+```mermaid
+sequenceDiagram
+    participant S as Sender
+    participant R as Receiver
+    Note over S,R: New connection open
+    S->>R: transfer_resume { offerId }
+    loop Every 3 s while a file is being stored
+        R-->>S: transfer_resume_wait { offerId }
+    end
+    R-->>S: transfer_resume_ok { offerId, fileIndex, offset, agreedChunkSize }
+    S->>R: chunks from that position, or only file_complete
+```
+
+An offer without an answer is sent again. A receiver that stopped the offer, or does not know it, answers `transfer_cancel`. A side that gets no answer or request in 10 seconds fails the offer.
 
 ---
 

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ArrowDown, ArrowUp, CheckCircle2, Loader2, X, XCircle } from 'lucide-react';
+import { useConnectionStore } from '../../stores/useConnectionStore';
 import { useTransferStore } from '../../stores/useTransferStore';
 import type { TransferProgress, TransferStatus } from '../../types/transfer.types';
 import { formatBytes, formatEta, formatSpeed } from '../../utils/formatters';
@@ -61,7 +62,9 @@ function TransferRow({ item }: { readonly item: TransferProgress }) {
   const nameId = `transfer-${item.fileId}`;
 
   const isUpload = item.direction === 'upload';
+  const showReconnecting = useConnectionStore((s) => s.showReconnecting);
   const isTransferring = item.status === 'transferring';
+  const isPaused = isTransferring && showReconnecting;
   const isActive = isTransferring || item.status === 'pending_approval' || item.status === 'queued';
   const DirectionIcon = isUpload ? ArrowUp : ArrowDown;
 
@@ -88,10 +91,14 @@ function TransferRow({ item }: { readonly item: TransferProgress }) {
           {isTransferring ? (
             <div className="text-right">
               <span className="font-mono text-xs font-semibold text-indigo-400">{item.percent}%</span>
-              <p className="flex justify-end gap-2 text-[11px] text-slate-400">
-                <span>{formatSpeed(item.speedBytesPerSec)}</span>
-                <span>{format(t.transfers.timeLeft, { time: formatEta(item.etaSeconds) })}</span>
-              </p>
+              {isPaused ? (
+                <p className="text-[11px] text-amber-400">{t.transfers.statusPaused}</p>
+              ) : (
+                <p className="flex justify-end gap-2 text-[11px] text-slate-400">
+                  <span>{formatSpeed(item.speedBytesPerSec)}</span>
+                  <span>{format(t.transfers.timeLeft, { time: formatEta(item.etaSeconds) })}</span>
+                </p>
+              )}
             </div>
           ) : (
             <span

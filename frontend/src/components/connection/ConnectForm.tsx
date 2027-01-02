@@ -9,6 +9,8 @@ export function ConnectForm() {
   const pairState = useConnectionStore((s) => s.pairState);
   const peerDisplayName = useConnectionStore((s) => s.peerDisplayName);
   const webrtcState = useConnectionStore((s) => s.webrtcState);
+  const reconnecting = useConnectionStore((s) => s.reconnecting);
+  const showReconnecting = useConnectionStore((s) => s.showReconnecting);
   const error = useConnectionStore((s) => s.error);
   const requestPair = useConnectionStore((s) => s.requestPair);
   const cancelRequest = useConnectionStore((s) => s.cancelRequest);
@@ -45,12 +47,16 @@ export function ConnectForm() {
           <div>
             <p className="text-xs text-slate-400">{t.connect.connectedWith}</p>
             <p className="font-mono text-sm font-semibold text-slate-200">{peerDisplayName}</p>
-            {webrtcState !== 'connected' ? (
+            {showReconnecting || (webrtcState !== 'connected' && !reconnecting) ? (
               <p className="mt-1 flex items-center gap-1.5 text-xs text-amber-300">
                 <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
-                {t.connect.settingUpConnection}
+                {showReconnecting ? t.connect.reconnecting : t.connect.settingUpConnection}
               </p>
             ) : null}
+            {/* Always present while paired, so that screen readers announce the text when it appears. */}
+            <p role="status" className="text-xs text-slate-400">
+              {showReconnecting ? t.connect.reconnectingHint : null}
+            </p>
           </div>
           <button
             type="button"

@@ -13,10 +13,15 @@ export type ServerMessageType =
 
 export type SignalType = 'offer' | 'answer' | 'ice-candidate';
 
-/** A signal's payload type depends on its signalType. */
+/** Connection attempt within the pair, counted from 1 by the initiator. Builds before recovery do not send it. */
+export interface SignalAttempt {
+  attempt?: number;
+}
+
+/** A signal's payload type depends on its signalType. The server relays the payload without reading it. */
 export type SignalBody =
-  | { signalType: 'offer' | 'answer'; payload: RTCSessionDescriptionInit }
-  | { signalType: 'ice-candidate'; payload: RTCIceCandidateInit };
+  | { signalType: 'offer' | 'answer'; payload: RTCSessionDescriptionInit & SignalAttempt }
+  | { signalType: 'ice-candidate'; payload: RTCIceCandidateInit & SignalAttempt };
 
 export type ErrorCode = 'PEER_UNAVAILABLE' | 'INVALID_STATE' | 'NOT_PAIRED' | 'INVALID_MESSAGE' | 'RATE_LIMITED';
 

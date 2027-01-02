@@ -173,6 +173,25 @@ export class SignalingService {
     };
   }
 
+  /**
+   * Replaces a socket that looks open but may be dead: after a change of network the browser can take
+   * minutes to report it. Closed without a code, so the server holds the pair. Returns false if no socket is open.
+   */
+  replaceSocket(): boolean {
+    const socket = this.ws;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    logger.warn('[Signaling] Replacing a socket that does not respond');
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onclose = null;
+    socket.onerror = null;
+    socket.close();
+    this.ws = null;
+    this.reconnectAttempts = 0;
+    this.connect();
+    return true;
+  }
+
   disconnect(): void {
     this.isExplicitDisconnect = true;
     this.isWaitingForVisibility = false;

@@ -10,6 +10,7 @@ type ControlMessageListener = (msg: ControlMessage) => void | Promise<void>;
 type BinaryChunkListener = (chunk: ArrayBuffer) => void | Promise<void>;
 type ConnectionStateListener = (state: RTCPeerConnectionState) => void;
 type ErrorListener = (error: Error) => void;
+type ChannelListener = () => void;
 
 // Direct P2P only: STUN for discovery, never TURN (see openspec/specs/webrtc-channel).
 // One server per operator: a symmetric NAT only shows different ports to different IPs.
@@ -20,6 +21,9 @@ const STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.sipgate.net:3478' },
   { urls: 'stun:global.stun.twilio.com:3478' },
 ];
+
+/** The attempt of a signal that carries no number. */
+const FIRST_ATTEMPT = 1;
 
 // Send backpressure: pause above 512 KB buffered, resume when it drains to 256 KB.
 const HIGH_WATER_MARK = 512 * 1024;
@@ -96,11 +100,19 @@ export class WebRTCService {
   private drainResolve: (() => void) | null = null;
   private pendingCandidates: RTCIceCandidateInit[] = [];
   private portPredictor = new PortPredictor();
+  /** This side's role in the current pair; null without a pair. */
+  private initiator: boolean | null = null;
+  /** Number of the current connection attempt. Signals of any other attempt are ignored. */
+  private attempt = FIRST_ATTEMPT;
+  /** The current connection already belongs to an offer, so the next offer needs a new one. */
+  private offerReceived = false;
 
   private controlListeners = new Set<ControlMessageListener>();
   private binaryListeners = new Set<BinaryChunkListener>();
   private stateListeners = new Set<ConnectionStateListener>();
   private errorListeners = new Set<ErrorListener>();
+  private channelsOpenListeners = new Set<ChannelListener>();
+  private channelsClosedListeners = new Set<ChannelListener>();
 
   constructor() {
     if (typeof window !== 'undefined' && isDebugLoggingEnabled) {
@@ -129,7 +141,24 @@ export class WebRTCService {
   async startPair(initiator: boolean): Promise<void> {
     logger.info(`[WebRTC] Starting pair connection (initiator=${initiator})`);
     this.close();
+    this.initiator = initiator;
+    this.attempt = FIRST_ATTEMPT;
+    const pc = this.openConnection();
+    if (initiator) await this.sendOffer(pc);
+  }
 
+  /** Initiator only: replaces the connection of the current pair with a new attempt. Fails like startPair. */
+  async reconnect(): Promise<void> {
+    if (!this.initiator) return;
+    this.attempt++;
+    logger.info(`[WebRTC] Starting connection attempt ${this.attempt}`);
+    await this.sendOffer(this.openConnection());
+  }
+
+  /** Creates the connection of the current attempt, closing the previous one. */
+  private openConnection(): RTCPeerConnection {
+    this.closeConnection();
+    const attempt = this.attempt;
     const pc = new RTCPeerConnection({ iceServers: STUN_SERVERS });
     this.pc = pc;
 
@@ -167,14 +196,14 @@ export class WebRTCService {
         signalingService.send({
           type: 'signal',
           signalType: 'ice-candidate',
-          payload: event.candidate.toJSON(),
+          payload: { ...event.candidate.toJSON(), attempt },
         });
       } else {
         logger.debug('[WebRTC] Local ICE candidate gathering completed');
       }
     };
 
-    if (!initiator) {
+    if (!this.initiator) {
       pc.ondatachannel = (event) => {
         logger.debug(`[WebRTC] Incoming data channel "${event.channel.label}"`);
         if (event.channel.label === 'p2p-control') {
@@ -183,24 +212,32 @@ export class WebRTCService {
           this.setupDataChannel(event.channel);
         }
       };
-      return;
     }
+    return pc;
+  }
 
+  private async sendOffer(pc: RTCPeerConnection): Promise<void> {
+    const attempt = this.attempt;
     try {
       this.setupControlChannel(pc.createDataChannel('p2p-control', { ordered: true }));
       this.setupDataChannel(pc.createDataChannel('p2p-data', { ordered: true }));
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
+      if (this.pc !== pc) return;
 
       signalingService.send({
         type: 'signal',
         signalType: 'offer',
-        payload: { type: offer.type, sdp: offer.sdp },
+        payload: { type: offer.type, sdp: offer.sdp, attempt },
       });
     } catch (err) {
       const error = toError(err, 'Failed to create the WebRTC offer');
-      logger.error('[WebRTC] Failed to start pair as initiator:', error);
+      if (this.pc !== pc) {
+        logger.debug('[WebRTC] Offer of a replaced connection failed:', error);
+        return;
+      }
+      logger.error('[WebRTC] Failed to create the offer:', error);
       this.reportError(error);
       throw error;
     }
@@ -209,8 +246,14 @@ export class WebRTCService {
   private setupControlChannel(channel: RTCDataChannel): void {
     this.controlChannel = channel;
 
-    channel.onopen = () => logger.info(`[WebRTC] Control channel "${channel.label}" open`);
-    channel.onclose = () => logger.info(`[WebRTC] Control channel "${channel.label}" closed`);
+    channel.onopen = () => {
+      logger.info(`[WebRTC] Control channel "${channel.label}" open`);
+      this.notifyIfChannelsOpen();
+    };
+    channel.onclose = () => {
+      logger.info(`[WebRTC] Control channel "${channel.label}" closed`);
+      this.channelsClosedListeners.forEach((listener) => listener());
+    };
     channel.onerror = (event) => logger.error(`[WebRTC] Control channel "${channel.label}" error:`, event);
 
     channel.onmessage = (event: MessageEvent<unknown>) => {
@@ -238,10 +281,14 @@ export class WebRTCService {
       }
     };
 
-    channel.onopen = () => logger.info(`[WebRTC] Data channel "${channel.label}" open`);
+    channel.onopen = () => {
+      logger.info(`[WebRTC] Data channel "${channel.label}" open`);
+      this.notifyIfChannelsOpen();
+    };
     channel.onclose = () => {
       logger.info(`[WebRTC] Data channel "${channel.label}" closed`);
       releaseDrainWait();
+      this.channelsClosedListeners.forEach((listener) => listener());
     };
     channel.onerror = (event) => {
       logger.error(`[WebRTC] Data channel "${channel.label}" error:`, event);
@@ -257,7 +304,27 @@ export class WebRTCService {
     };
   }
 
+  private notifyIfChannelsOpen(): void {
+    if (this.isDataChannelReady()) this.channelsOpenListeners.forEach((listener) => listener());
+  }
+
   private async handleRemoteSignal(signal: SignalBody): Promise<void> {
+    const attempt = signal.payload.attempt ?? FIRST_ATTEMPT;
+    if (signal.signalType === 'offer') {
+      if (this.initiator !== false) {
+        logger.warn('[WebRTC] Ignored an offer: this side is not waiting for one');
+        return;
+      }
+      // Every offer after the first replaces the connection, even if it still looks connected.
+      const isReusable = this.pc !== null && !this.offerReceived && attempt === this.attempt;
+      this.attempt = attempt;
+      if (!isReusable) this.openConnection();
+      this.offerReceived = true;
+    } else if (attempt !== this.attempt) {
+      logger.debug(`[WebRTC] Ignored ${signal.signalType} of attempt ${attempt} (current ${this.attempt})`);
+      return;
+    }
+
     const pc = this.pc;
     if (!pc) {
       logger.warn(`[WebRTC] Received ${signal.signalType} without an active peer connection`);
@@ -277,19 +344,25 @@ export class WebRTCService {
       }
 
       await pc.setRemoteDescription(new RTCSessionDescription(signal.payload));
+      if (this.pc !== pc) return;
       await this.flushPendingCandidates(pc);
 
       if (signal.signalType === 'offer') {
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
+        if (this.pc !== pc) return;
         signalingService.send({
           type: 'signal',
           signalType: 'answer',
-          payload: { type: answer.type, sdp: answer.sdp },
+          payload: { type: answer.type, sdp: answer.sdp, attempt },
         });
       }
     } catch (err) {
       const error = toError(err, `Failed to process remote ${signal.signalType}`);
+      if (this.pc !== pc) {
+        logger.debug(`[WebRTC] Remote ${signal.signalType} of a replaced connection failed:`, error);
+        return;
+      }
       logger.error(`[WebRTC] Error processing remote ${signal.signalType}:`, error);
       // A failed candidate is recoverable (others may succeed); a failed offer/answer is not.
       if (signal.signalType !== 'ice-candidate') {
@@ -378,10 +451,10 @@ export class WebRTCService {
       }, timeoutMs);
 
       const checkInterval = setInterval(() => {
-        if (!this.dataChannel || this.dataChannel.readyState !== 'open') {
+        if (dc.readyState !== 'open') {
           cleanup();
           reject(new Error('WebRTC data channel is not open'));
-        } else if (this.dataChannel.bufferedAmount === 0) {
+        } else if (dc.bufferedAmount === 0) {
           cleanup();
           resolve();
         }
@@ -464,7 +537,46 @@ export class WebRTCService {
     return () => this.errorListeners.delete(listener);
   }
 
+  /** Both channels of a connection are open. */
+  onChannelsOpen(listener: ChannelListener): () => void {
+    this.channelsOpenListeners.add(listener);
+    return () => this.channelsOpenListeners.delete(listener);
+  }
+
+  /** A channel closed without this side closing the connection. */
+  onChannelsClosed(listener: ChannelListener): () => void {
+    this.channelsClosedListeners.add(listener);
+    return () => this.channelsClosedListeners.delete(listener);
+  }
+
+  /** Ends the pair: later signals are ignored. */
   close(): void {
+    this.initiator = null;
+    this.closeConnection();
+  }
+
+  /**
+   * Closes the connection but keeps the pair, so an offer can still start a new one.
+   * Its handlers are detached first: late events and chunks must not reach the next connection.
+   */
+  closeConnection(): void {
+    for (const channel of [this.controlChannel, this.dataChannel]) {
+      if (!channel) continue;
+      channel.onopen = null;
+      channel.onclose = null;
+      channel.onerror = null;
+      channel.onmessage = null;
+      channel.onbufferedamountlow = null;
+    }
+    if (this.pc) {
+      this.pc.onconnectionstatechange = null;
+      this.pc.oniceconnectionstatechange = null;
+      this.pc.onicegatheringstatechange = null;
+      this.pc.onsignalingstatechange = null;
+      this.pc.onicecandidateerror = null;
+      this.pc.onicecandidate = null;
+      this.pc.ondatachannel = null;
+    }
     // Release a pending drain wait so sendChunk callers see the closed channel and fail
     if (this.drainResolve) {
       this.drainResolve();
@@ -484,6 +596,7 @@ export class WebRTCService {
     }
     this.pendingCandidates = [];
     this.portPredictor = new PortPredictor();
+    this.offerReceived = false;
   }
 }
 

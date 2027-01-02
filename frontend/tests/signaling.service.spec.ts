@@ -225,4 +225,33 @@ describe('SignalingService (FE-SIG)', () => {
     await flush();
     expect(sockets).toHaveLength(2);
   });
+
+  it('FE-SIG-12: replaceSocket resumes the pair on a new socket and ignores the old one', async () => {
+    sockets[0].receive(pairAccepted);
+    const close = vi.spyOn(sockets[0], 'close');
+    const closeListener = vi.fn();
+    service.onClose(closeListener);
+
+    expect(service.replaceSocket()).toBe(true);
+    await flush();
+    expect(close).toHaveBeenCalledWith();
+    expect(sockets).toHaveLength(2);
+    sockets[1].open();
+    expect(sockets[1].sent).toEqual([{ type: 'resume_pair', token: 'pair-secret' }]);
+
+    received.length = 0;
+    sockets[0].receive({ type: 'peer_disconnected', message: 'late' });
+    sockets[0].drop(4001);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(received).toEqual([]);
+    expect(closeListener).not.toHaveBeenCalled();
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('FE-SIG-13: replaceSocket does nothing while no socket is open', async () => {
+    sockets[0].drop(1006);
+    expect(service.replaceSocket()).toBe(false);
+    await flush();
+    expect(sockets).toHaveLength(1);
+  });
 });

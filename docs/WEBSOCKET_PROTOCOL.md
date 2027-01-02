@@ -70,7 +70,8 @@ Relayed WebRTC signaling message from the paired peer.
   "signalType": "offer", 
   "payload": {
     "type": "offer",
-    "sdp": "v=0\r\no=- 461173... ..."
+    "sdp": "v=0\r\no=- 461173... ...",
+    "attempt": 1
   }
 }
 ```
@@ -78,6 +79,8 @@ Relayed WebRTC signaling message from the paired peer.
 - `"offer"`: WebRTC SDP Offer
 - `"answer"`: WebRTC SDP Answer
 - `"ice-candidate"`: ICE Candidate information
+
+The server relays `payload` without reading it. Clients add `attempt` to it: the number of the connection attempt within the pair, counted from 1 by the initiator. Answers and candidates carry the number of the offer they belong to, and a client ignores those of any other attempt. Every offer after the first starts a new connection. A payload without `attempt` belongs to attempt 1.
 
 ### 2.6. `peer_disconnected`
 Sent to a paired client when the pair ends because the partner left, closed its tab, was closed by the server, or lost its connection and did not return in time.
@@ -182,7 +185,8 @@ Relays WebRTC SDP offers/answers or ICE candidates to the connected partner.
   "signalType": "offer",
   "payload": {
     "type": "offer",
-    "sdp": "v=0\r\no=- 461173... ..."
+    "sdp": "v=0\r\no=- 461173... ...",
+    "attempt": 1
   }
 }
 ```

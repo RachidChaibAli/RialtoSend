@@ -459,7 +459,8 @@ describe('TransferStore failure handling (FE-TRF-FAIL)', () => {
 
   it('FE-TRF-17: a send failure mid-batch cancels the remaining files', async () => {
     const sendControlSpy = vi.spyOn(webrtcService, 'sendControl').mockReturnValue(true);
-    vi.spyOn(webrtcService, 'sendChunk').mockRejectedValue(new Error('WebRTC data channel is not open'));
+    vi.spyOn(webrtcService, 'sendChunk').mockRejectedValue(new Error('Send failed'));
+    vi.spyOn(webrtcService, 'isDataChannelReady').mockReturnValue(true);
 
     await useTransferStore.getState().sendOffer([new File(['abc'], 'a.txt'), new File(['def'], 'b.txt')], 'Me');
     const unsub = useTransferStore.getState().initTransferEvents();
@@ -472,6 +473,7 @@ describe('TransferStore failure handling (FE-TRF-FAIL)', () => {
     expect(transfers[`${offerId}:0`].status).toBe('failed');
     expect(transfers[`${offerId}:1`].status).toBe('cancelled');
     expect(isSending).toBe(false);
+    expect(sendControlSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'transfer_cancel', offerId }));
     unsub();
   });
 });
@@ -814,5 +816,524 @@ describe('TransferStore protocol and private storage (FE-TRF-OPFS)', () => {
     expect(sendControlSpy).not.toHaveBeenCalled();
     expect(useTransferStore.getState().notice).toBe('tooManyFiles');
     expect(useTransferStore.getState().isSending).toBe(false);
+  });
+});
+
+describe('TransferStore across lost connections (FE-TRF-RES)', () => {
+  const store = () => useTransferStore.getState();
+  const control = async (msg: unknown) => {
+    for (const listener of [...(webrtcService as any).controlListeners]) await listener(msg);
+  };
+  const data = async (message: ArrayBuffer) => {
+    for (const listener of [...(webrtcService as any).binaryListeners]) await listener(message);
+  };
+  const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+  const bytesOf = (size: number, seed = 0) => Uint8Array.from({ length: size }, (_, i) => (i * 7 + seed) % 251);
+
+  let online = true;
+  let sent: any[] = [];
+  let chunks: { fileIndex: number; offset: number; payload: Uint8Array }[] = [];
+  let maxChunk = 112;
+  let unsub: () => void = () => {};
+
+  const lose = () => {
+    online = false;
+    store().pauseTransfers();
+  };
+  const reopen = async () => {
+    online = true;
+    sent = [];
+    for (const listener of (webrtcService as any).channelsOpenListeners) listener();
+    await tick();
+  };
+  const sentOf = (type: string) => sent.filter((msg) => msg.type === type);
+
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
+    fakeOpfs().reset();
+    URL.createObjectURL = vi.fn().mockReturnValue('blob:mock-url');
+    URL.revokeObjectURL = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    online = true;
+    sent = [];
+    chunks = [];
+    maxChunk = 112;
+    const { decodeChunk } = await import('../src/services/chunkHeader');
+    vi.spyOn(webrtcService, 'isDataChannelReady').mockImplementation(() => online);
+    vi.spyOn(webrtcService, 'getMaxChunkSize').mockImplementation(() => maxChunk);
+    vi.spyOn(webrtcService, 'waitForBufferedAmountZero').mockResolvedValue(undefined);
+    vi.spyOn(webrtcService, 'sendControl').mockImplementation((msg) => {
+      if (online) sent.push(msg);
+      return online;
+    });
+    vi.spyOn(webrtcService, 'sendChunk').mockImplementation(async (message) => {
+      if (!online) throw new Error('WebRTC data channel is not open');
+      const decoded = decodeChunk(message);
+      if (decoded) chunks.push(decoded);
+    });
+    store().resetSessionTransfers(true);
+    unsub = store().initTransferEvents();
+  });
+
+  afterEach(() => {
+    unsub();
+    store().resetSessionTransfers(true);
+    vi.useRealTimers();
+  });
+
+  describe('sender', () => {
+    const fileOf = (bytes: Uint8Array, name = 'a.bin') => {
+      const file = new File([bytes], name);
+      // Not through jsdom's FileReader, which depends on real timers.
+      file.slice = (start = 0, end = bytes.length) =>
+        ({ arrayBuffer: async () => bytes.slice(start, end).buffer }) as unknown as Blob;
+      return file;
+    };
+    async function offerFiles(files: File[]): Promise<string> {
+      await store().sendOffer(files);
+      return sentOf('file_offer')[0].offer.offerId as string;
+    }
+    const accept = (offerId: string) =>
+      control({ type: 'file_accept', offerId, agreedChunkSize: 112, protocolVersion: TRANSFER_PROTOCOL_VERSION });
+    const resumeAt = (offerId: string, fileIndex: number, offset: number, agreedChunkSize = 112) =>
+      control({ type: 'transfer_resume_ok', offerId, fileIndex, offset, agreedChunkSize });
+    const statuses = (offerId: string) =>
+      Object.values(store().transfers)
+        .filter((row) => row.offerId === offerId)
+        .map((row) => row.status);
+
+    it('FE-RES-01: continues at the exact offset with the new chunk size', async () => {
+      const content = bytesOf(1000);
+      const offerId = await offerFiles([fileOf(content)]);
+      // The connection breaks while the fourth chunk is being sent, before the store is told.
+      let count = 0;
+      const sendChunk = vi.mocked(webrtcService.sendChunk).getMockImplementation()!;
+      vi.mocked(webrtcService.sendChunk).mockImplementation(async (message) => {
+        if (++count === 4) online = false;
+        return sendChunk(message);
+      });
+      await accept(offerId);
+      await tick();
+      expect(chunks).toHaveLength(3);
+      expect(statuses(offerId)).toEqual(['transferring']);
+      lose();
+      await tick(120_000);
+      expect(statuses(offerId)).toEqual(['transferring']);
+      expect(store().isSending).toBe(true);
+
+      maxChunk = 62;
+      await reopen();
+      expect(sent).toEqual([{ type: 'transfer_resume', offerId }]);
+      chunks = [];
+      await resumeAt(offerId, 0, 150);
+      await tick();
+
+      expect(chunks[0].offset).toBe(150);
+      expect(chunks.every((c) => c.payload.byteLength <= 50)).toBe(true);
+      const received = new Uint8Array(1000);
+      received.set(content.subarray(0, 150));
+      for (const c of chunks) received.set(c.payload, c.offset);
+      expect(received).toEqual(content);
+      expect(sentOf('file_complete')).toHaveLength(1);
+      await control({ type: 'file_ack', fileId: `${offerId}:0`, status: 'ok' });
+      await tick();
+      expect(statuses(offerId)).toEqual(['completed']);
+      expect(store().isSending).toBe(false);
+    });
+
+    it('FE-RES-02: the acknowledgment timeout does not run during the pause', async () => {
+      const offerId = await offerFiles([fileOf(bytesOf(50)), fileOf(bytesOf(50), 'b.bin')]);
+      await accept(offerId);
+      await tick();
+      expect(sentOf('file_complete')).toHaveLength(1);
+      await tick(15_000);
+      lose();
+      await tick(60_000);
+      expect(statuses(offerId)).toEqual(['transferring', 'queued']);
+
+      // The ack of the first file was lost: it is not sent again.
+      await reopen();
+      chunks = [];
+      await resumeAt(offerId, 1, 0);
+      await tick();
+      expect(statuses(offerId)).toEqual(['completed', 'transferring']);
+      expect(chunks.map((c) => c.fileIndex)).toEqual([1]);
+    });
+
+    it('FE-RES-03: a lost ack of the last file completes the offer without sending anything', async () => {
+      const offerId = await offerFiles([fileOf(bytesOf(50))]);
+      await accept(offerId);
+      await tick();
+      lose();
+      await reopen();
+      chunks = [];
+      await resumeAt(offerId, 1, 0);
+      await tick();
+      expect(statuses(offerId)).toEqual(['completed']);
+      expect(chunks).toEqual([]);
+      expect(sentOf('file_complete')).toEqual([]);
+      expect(store().isSending).toBe(false);
+    });
+
+    it('FE-RES-04: a lost file_complete is sent again without data', async () => {
+      const offerId = await offerFiles([fileOf(bytesOf(50))]);
+      await accept(offerId);
+      await tick();
+      lose();
+      await reopen();
+      chunks = [];
+      await resumeAt(offerId, 0, 50);
+      await tick();
+      expect(chunks).toEqual([]);
+      expect(sentOf('file_complete')).toEqual([{ type: 'file_complete', fileId: `${offerId}:0`, totalBytes: 50 }]);
+    });
+
+    it('FE-RES-05: an offer without an answer is repeated, and a second acceptance is ignored', async () => {
+      const offerId = await offerFiles([fileOf(bytesOf(50))]);
+      lose();
+      await tick(60_000);
+      await reopen();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({ type: 'file_offer', offer: { offerId } });
+      await accept(offerId);
+      await accept(offerId);
+      await tick();
+      expect(chunks).toHaveLength(1);
+      expect(sentOf('file_complete')).toHaveLength(1);
+    });
+
+    it.each([true, false])('FE-RES-06: a cancellation during the drop is sent on the next connection (accepted=%s)', async (accepted) => {
+      const offerId = await offerFiles([fileOf(bytesOf(50))]);
+      if (accepted) await accept(offerId);
+      await tick();
+      lose();
+      store().cancelTransfer(`${offerId}:0`);
+      expect(statuses(offerId)).toEqual(['cancelled']);
+      await reopen();
+      expect(sent).toEqual([{ type: 'transfer_cancel', offerId, reason: 'Cancelled by peer' }]);
+      await resumeAt(offerId, 0, 0);
+      await tick();
+      expect(statuses(offerId)).toEqual(['cancelled']);
+    });
+
+    it('FE-RES-07: no answer in 10 s fails the offer, but a receiver that is still storing extends it', async () => {
+      const offerId = await offerFiles([fileOf(bytesOf(50))]);
+      await accept(offerId);
+      await tick();
+      lose();
+      await reopen();
+      for (let i = 0; i < 10; i++) {
+        await tick(3000);
+        await control({ type: 'transfer_resume_wait', offerId });
+      }
+      expect(statuses(offerId)).toEqual(['transferring']);
+      await tick(9999);
+      expect(statuses(offerId)).toEqual(['transferring']);
+      await tick(1);
+      expect(statuses(offerId)).toEqual(['failed']);
+      expect(sentOf('transfer_cancel')).toHaveLength(1);
+      expect(store().isSending).toBe(false);
+    });
+
+    it.each([
+      ['an offset past the end', 0, 51],
+      ['a file past the end', 2, 0],
+      ['an offset after the last file', 1, 1],
+    ])('FE-RES-08: %s fails the offer and sends no data', async (_label, fileIndex, offset) => {
+      const offerId = await offerFiles([fileOf(bytesOf(50))]);
+      await accept(offerId);
+      await tick();
+      lose();
+      await reopen();
+      chunks = [];
+      await resumeAt(offerId, fileIndex, offset);
+      await tick();
+      expect(statuses(offerId)).toEqual(['failed']);
+      expect(sentOf('transfer_cancel')).toHaveLength(1);
+      expect(chunks).toEqual([]);
+    });
+
+    it('FE-RES-09: an unreadable file fails with its own error and ends the batch', async () => {
+      const broken = fileOf(bytesOf(50));
+      broken.slice = () => ({ arrayBuffer: () => Promise.reject(new DOMException('gone', 'NotReadableError')) }) as unknown as Blob;
+      const offerId = await offerFiles([broken, fileOf(bytesOf(50), 'b.bin')]);
+      await accept(offerId);
+      await tick();
+      expect(statuses(offerId)).toEqual(['failed', 'cancelled']);
+      expect(store().transfers[`${offerId}:0`].errorKey).toBe('fileUnreadable');
+      expect(sentOf('transfer_cancel')).toHaveLength(1);
+      expect(store().isSending).toBe(false);
+    });
+
+    it('FE-RES-10: speed after a pause counts only the data sent since it resumed', async () => {
+      const offerId = await offerFiles([fileOf(bytesOf(1000))]);
+      await accept(offerId);
+      await tick();
+      lose();
+      await tick(30_000);
+      await reopen();
+      const sendChunk = vi.mocked(webrtcService.sendChunk).getMockImplementation()!;
+      vi.mocked(webrtcService.sendChunk).mockImplementation(async (message) => {
+        await new Promise((r) => setTimeout(r, 1000));
+        return sendChunk(message);
+      });
+      await resumeAt(offerId, 0, 800);
+      await tick(1000);
+      const row = store().transfers[`${offerId}:0`];
+      expect(row.transferredBytes).toBe(900);
+      expect(row.speedBytesPerSec).toBeCloseTo(100, 0);
+    });
+
+    it('FE-RES-11: the pair ending during the pause fails the files that were not finished', async () => {
+      const offerId = await offerFiles([fileOf(bytesOf(50)), fileOf(bytesOf(50), 'b.bin')]);
+      await accept(offerId);
+      await tick();
+      await control({ type: 'file_ack', fileId: `${offerId}:0`, status: 'ok' });
+      await tick();
+      lose();
+      store().resetSessionTransfers(false);
+      expect(statuses(offerId)).toEqual(['completed', 'failed']);
+      await reopen();
+      expect(sent).toEqual([]);
+    });
+  });
+
+  describe('receiver', () => {
+    const offerId = 'in';
+    const makeOffer = (...sizes: number[]): TransferOfferPayload => ({
+      offerId,
+      senderName: 'Sender',
+      totalBytes: sizes.reduce((a, b) => a + b, 0),
+      files: sizes.map((size, i) => ({
+        id: `in:${i}`,
+        name: `${i}.bin`,
+        size,
+        type: 'application/octet-stream',
+        lastModified: 0,
+        totalChunks: 1,
+        chunkSize: 100,
+      })),
+      protocolVersion: TRANSFER_PROTOCOL_VERSION,
+    });
+    const status = (index = 0) => store().transfers[`in:${index}`]?.status;
+    const complete = (index: number, totalBytes: number) => control({ type: 'file_complete', fileId: `in:${index}`, totalBytes });
+    const resume = () => control({ type: 'transfer_resume', offerId });
+    const part = (bytes: Uint8Array, from: number, to: number, index = 0) => data(encodeChunk(index, from, bytes.slice(from, to).buffer));
+
+    async function receive(mode: 'opfs' | 'memory', ...sizes: number[]): Promise<void> {
+      await control({ type: 'file_offer', offer: makeOffer(...sizes) });
+      useTransferStore.setState({ offerStorage: { mode } });
+      await store().acceptOffer(offerId);
+    }
+
+    it.each(['opfs', 'memory'] as const)('FE-RES-20: bytes received across two drops give the original content (%s)', async (mode) => {
+      const content = bytesOf(300);
+      let blobParts: BlobPart[] = [];
+      const RealBlob = globalThis.Blob;
+      if (mode === 'memory') {
+        vi.stubGlobal('Blob', class extends RealBlob {
+          constructor(parts: BlobPart[], options?: BlobPropertyBag) {
+            super(parts, options);
+            blobParts = [...parts];
+          }
+        });
+      }
+      await receive(mode, 300);
+      await part(content, 0, 100);
+      for (const [from, to] of [[100, 180], [180, 300]]) {
+        lose();
+        await tick(40_000);
+        expect(status()).toBe('transferring');
+        await reopen();
+        await resume();
+        expect(sentOf('transfer_resume_ok')).toEqual([
+          { type: 'transfer_resume_ok', offerId, fileIndex: 0, offset: from, agreedChunkSize: 112 },
+        ]);
+        await part(content, from, to);
+      }
+      const stored = mode === 'opfs' ? [...fakeOpfs().files.values()][0] : null;
+      await complete(0, 300);
+      vi.unstubAllGlobals();
+
+      const result = stored ? stored.bytes : Uint8Array.from(blobParts.flatMap((p) => [...(p as Uint8Array)]));
+      expect(result).toEqual(content);
+      expect(sentOf('file_ack')).toMatchObject([{ status: 'ok' }]);
+    });
+
+    it('FE-RES-21: the trailing-data timeout does not run during the pause', async () => {
+      await receive('memory', 100);
+      await part(bytesOf(100), 0, 50);
+      await complete(0, 100);
+      await tick(10_000);
+      lose();
+      await tick(60_000);
+      expect(status()).toBe('transferring');
+      await reopen();
+      await resume();
+      await tick(60_000);
+      expect(status()).toBe('transferring');
+    });
+
+    it('FE-RES-22: a finished offer answers with the number of files, and a middle file with the next one', async () => {
+      await receive('memory', 10, 10);
+      await part(bytesOf(10), 0, 10);
+      lose(); // the ack of file 0 is lost
+      await reopen();
+      await resume();
+      await complete(0, 10);
+      lose();
+      await reopen();
+      await resume();
+      expect(sentOf('transfer_resume_ok')).toMatchObject([{ fileIndex: 1, offset: 0 }]);
+      await part(bytesOf(10), 0, 10, 1);
+      await complete(1, 10);
+      lose();
+      await reopen();
+      await resume();
+      expect(sentOf('transfer_resume_ok')).toMatchObject([{ fileIndex: 2, offset: 0 }]);
+    });
+
+    it('FE-RES-23: a slow store reports that it is still working and then answers', async () => {
+      await receive('opfs', 10);
+      let releaseDisk: () => void = () => {};
+      fakeOpfs().state.gate = new Promise<void>((resolve) => (releaseDisk = resolve));
+      await part(bytesOf(10), 0, 10);
+      const completing = complete(0, 10);
+      await tick();
+      lose();
+      await reopen();
+      const resuming = resume();
+      await tick(30_000);
+      expect(sentOf('transfer_resume_wait').length).toBeGreaterThanOrEqual(10);
+      expect(sentOf('transfer_resume_ok')).toEqual([]);
+      expect(sentOf('transfer_cancel')).toEqual([]);
+
+      releaseDisk();
+      await Promise.all([completing, resuming]);
+      expect(sentOf('transfer_resume_ok')).toMatchObject([{ fileIndex: 1, offset: 0 }]);
+      const waits = sentOf('transfer_resume_wait').length;
+      await tick(30_000);
+      expect(sentOf('transfer_resume_wait')).toHaveLength(waits);
+    });
+
+    it('FE-RES-24: an open prompt stays open and can be accepted after the drop', async () => {
+      await control({ type: 'file_offer', offer: makeOffer(10) });
+      await tick();
+      const prompt = store().pendingOffer;
+      lose();
+      await tick(50_000);
+      await reopen();
+      await control({ type: 'file_offer', offer: makeOffer(10) });
+      expect(store().pendingOffer).toBe(prompt);
+      expect(sent).toEqual([]);
+      await store().acceptOffer(offerId);
+      expect(sentOf('file_accept')).toHaveLength(1);
+      await tick(20_000);
+      expect(status()).toBe('queued');
+    });
+
+    it('FE-RES-25: an offer accepted during the drop is accepted again when it is repeated', async () => {
+      await control({ type: 'file_offer', offer: makeOffer(10) });
+      await tick();
+      lose();
+      await store().acceptOffer(offerId);
+      await reopen();
+      await control({ type: 'file_offer', offer: makeOffer(10) });
+      expect(store().pendingOffer).toBeNull();
+      expect(sentOf('file_accept')).toHaveLength(1);
+      await tick(20_000);
+      expect(status()).toBe('queued');
+      await part(bytesOf(10), 0, 10);
+      await complete(0, 10);
+      expect(status()).toBe('completed');
+    });
+
+    it('FE-RES-26: an offer declined during the drop is declined again without a prompt', async () => {
+      await control({ type: 'file_offer', offer: makeOffer(10) });
+      lose();
+      store().rejectOffer(offerId);
+      await reopen();
+      await control({ type: 'file_offer', offer: makeOffer(10) });
+      expect(store().pendingOffer).toBeNull();
+      expect(sent).toMatchObject([{ type: 'file_reject', offerId }]);
+    });
+
+    it('FE-RES-27: a transfer cancelled during the drop answers transfer_cancel and discards its data', async () => {
+      await receive('opfs', 100);
+      await part(bytesOf(100), 0, 50);
+      lose();
+      store().cancelTransfer('in:0');
+      await tick();
+      expect(fakeOpfs().files.size).toBe(0);
+      await reopen();
+      await resume();
+      expect(sent).toMatchObject([{ type: 'transfer_cancel', offerId }]);
+      expect(status()).toBe('cancelled');
+    });
+
+    it('FE-RES-28: a cancellation by the sender during the drop arrives with the new connection', async () => {
+      await receive('opfs', 100);
+      await part(bytesOf(100), 0, 50);
+      lose();
+      await reopen();
+      await control({ type: 'transfer_cancel', offerId, reason: 'Cancelled by peer' });
+      await tick(20_000);
+      expect(status()).toBe('cancelled');
+      expect(fakeOpfs().files.size).toBe(0);
+      expect(sent).toEqual([]);
+    });
+
+    it('FE-RES-29: no request to resume in 10 s fails the offer and discards the partial file', async () => {
+      await receive('opfs', 100);
+      await part(bytesOf(100), 0, 50);
+      lose();
+      await reopen();
+      await tick(9999);
+      expect(status()).toBe('transferring');
+      await tick(1);
+      expect(status()).toBe('failed');
+      expect(sentOf('transfer_cancel')).toHaveLength(1);
+      expect(fakeOpfs().files.size).toBe(0);
+    });
+
+    it('FE-RES-30: a full disk found while storing during the drop reaches the sender with its code', async () => {
+      await receive('opfs', 10);
+      let releaseDisk: () => void = () => {};
+      fakeOpfs().state.gate = new Promise<void>((resolve) => (releaseDisk = resolve));
+      fakeOpfs().state.failWrite = Object.assign(new Error('Quota exceeded'), { name: 'QuotaExceededError' });
+      await part(bytesOf(10), 0, 10);
+      const completing = complete(0, 10);
+      await tick();
+      lose();
+      releaseDisk();
+      await completing;
+      expect(status()).toBe('failed');
+      await reopen();
+      await resume();
+      expect(sent).toMatchObject([{ type: 'transfer_cancel', offerId, code: 'disk_full' }]);
+    });
+
+    it('FE-RES-31: an unknown offer answers transfer_cancel', async () => {
+      await control({ type: 'transfer_resume', offerId: 'other' });
+      expect(sent).toMatchObject([{ type: 'transfer_cancel', offerId: 'other' }]);
+    });
+
+    it('FE-RES-32: offers in both directions resume independently', async () => {
+      await store().sendOffer([new File([bytesOf(50)], 'out.bin')]);
+      const outId = sentOf('file_offer')[0].offer.offerId as string;
+      await receive('memory', 100);
+      await part(bytesOf(100), 0, 40);
+      await control({ type: 'file_accept', offerId: outId, agreedChunkSize: 112, protocolVersion: TRANSFER_PROTOCOL_VERSION });
+      lose();
+      await reopen();
+      expect(sent).toEqual([{ type: 'transfer_resume', offerId: outId }]);
+      await resume();
+      expect(sentOf('transfer_resume_ok')).toMatchObject([{ offerId, offset: 40 }]);
+      // A stop of the incoming offer does not touch the outgoing one.
+      await control({ type: 'transfer_cancel', offerId });
+      expect(status()).toBe('cancelled');
+      expect(store().isSending).toBe(true);
+    });
   });
 });

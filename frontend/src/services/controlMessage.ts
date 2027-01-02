@@ -20,6 +20,7 @@ function isRecord(value: unknown): value is Fields {
 
 const isString = (value: unknown): value is string => typeof value === 'string';
 const isNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+const isPosition = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
 const isOptional = <T>(value: unknown, check: (v: unknown) => v is T): value is T | undefined =>
   value === undefined || check(value);
 
@@ -76,6 +77,14 @@ function parseFields(msg: Fields): ControlMessage | null {
       if (!isString(fileId) || (status !== 'ok' && status !== 'error')) return null;
       if (!isOptional(bytesReceived, isNumber) || !isOptional(error, isString)) return null;
       return { type: 'file_ack', fileId, status, bytesReceived, error };
+    }
+    case 'transfer_resume':
+    case 'transfer_resume_wait':
+      return isString(offerId) ? { type: msg.type, offerId } : null;
+    case 'transfer_resume_ok': {
+      const { fileIndex, offset, agreedChunkSize } = msg;
+      if (!isString(offerId) || !isPosition(fileIndex) || !isPosition(offset) || !isNumber(agreedChunkSize)) return null;
+      return { type: 'transfer_resume_ok', offerId, fileIndex, offset, agreedChunkSize };
     }
     default:
       return null;

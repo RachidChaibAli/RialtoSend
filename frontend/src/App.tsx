@@ -14,11 +14,15 @@ import { cn } from './utils/cn';
 function PairStatus() {
   const pairState = useConnectionStore((s) => s.pairState);
   const webrtcState = useConnectionStore((s) => s.webrtcState);
+  const reconnecting = useConnectionStore((s) => s.reconnecting);
+  const showReconnecting = useConnectionStore((s) => s.showReconnecting);
   const { t } = useI18n();
 
   const isPaired = pairState === 'paired';
-  const isConnected = isPaired && webrtcState === 'connected';
-  const label = isConnected ? t.app.p2pActive : isPaired ? t.app.p2pConnecting : t.app.notPaired;
+  // A very short interruption is not shown.
+  const isConnected = isPaired && (reconnecting ? !showReconnecting : webrtcState === 'connected');
+  const pairedLabel = showReconnecting ? t.app.p2pReconnecting : t.app.p2pConnecting;
+  const label = isConnected ? t.app.p2pActive : isPaired ? pairedLabel : t.app.notPaired;
 
   return (
     <div className="flex items-center gap-2 rounded-full border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-400">
@@ -29,7 +33,7 @@ function PairStatus() {
           isConnected ? 'bg-emerald-400' : isPaired ? 'bg-amber-400 motion-safe:animate-pulse' : 'bg-slate-600'
         )}
       />
-      <span>{label}</span>
+      <span role="status">{label}</span>
     </div>
   );
 }

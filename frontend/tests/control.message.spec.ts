@@ -32,6 +32,9 @@ describe('parseControlMessage (FE-CTL)', () => {
     { type: 'file_complete', fileId: 'o:0', totalBytes: 10 },
     { type: 'file_ack', fileId: 'o:0', status: 'ok', bytesReceived: 10 },
     { type: 'transfer_cancel', offerId: 'o', reason: 'stop', code: 'disk_full' },
+    { type: 'transfer_resume', offerId: 'o' },
+    { type: 'transfer_resume_wait', offerId: 'o' },
+    { type: 'transfer_resume_ok', offerId: 'o', fileIndex: 1, offset: 0, agreedChunkSize: 65536 },
   ];
 
   it.each(valid)('FE-CTL-01: parses a valid $type', (msg) => {
@@ -44,6 +47,12 @@ describe('parseControlMessage (FE-CTL)', () => {
     ['an unknown type', { type: 'file_resume', offerId: 'o' }],
     ['a malformed file in an offer', { type: 'file_offer', offer: { ...offer([file(0)]), files: [{ id: 'o:0' }] } }],
     ['an ack with an unknown status', { type: 'file_ack', fileId: 'o:0', status: 'maybe' }],
+    ['a resume without an offer', { type: 'transfer_resume' }],
+    ['a negative file index', { type: 'transfer_resume_ok', offerId: 'o', fileIndex: -1, offset: 0, agreedChunkSize: 1024 }],
+    ['a negative offset', { type: 'transfer_resume_ok', offerId: 'o', fileIndex: 0, offset: -1, agreedChunkSize: 1024 }],
+    ['a fractional file index', { type: 'transfer_resume_ok', offerId: 'o', fileIndex: 0.5, offset: 0, agreedChunkSize: 1024 }],
+    ['a fractional offset', { type: 'transfer_resume_ok', offerId: 'o', fileIndex: 0, offset: 1.5, agreedChunkSize: 1024 }],
+    ['a resume answer without an offset', { type: 'transfer_resume_ok', offerId: 'o', fileIndex: 0, agreedChunkSize: 1024 }],
     ['an array', []],
   ])('FE-CTL-02: rejects %s', (_label, msg) => {
     expect(parseControlMessage(JSON.stringify(msg))).toBeNull();

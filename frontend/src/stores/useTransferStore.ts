@@ -6,6 +6,7 @@ import {
   type TransferErrorKey,
   type TransferOfferPayload,
   type TransferProgress,
+  type TransferResumeOkControlMessage,
   type TransferStatus,
   type TransferStopCode,
 } from '../types/transfer.types';
@@ -25,6 +26,10 @@ export const TRAILING_DATA_TIMEOUT_MS = 15000;
 export const BUFFER_DRAIN_TIMEOUT_MS = 15000;
 /** Sender: how long to wait for `file_ack` after `file_complete`. */
 export const ACK_TIMEOUT_MS = 20000;
+/** How long an offer may wait to be resumed after a new connection opens. */
+export const RESUME_TIMEOUT_MS = 10000;
+/** Receiver: how often it reports that it is still storing a file before answering `transfer_resume`. */
+export const RESUME_WAIT_INTERVAL_MS = 3000;
 const UI_UPDATE_INTERVAL_MS = 250;
 
 /** Reads a Blob slice into an ArrayBuffer, in browsers and in the test environment. */
@@ -33,6 +38,13 @@ async function readBlobAsArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
     return await blob.arrayBuffer();
   }
   return await new Response(blob).arrayBuffer();
+}
+
+/** Resolves to the error instead of rejecting: a chunk is read ahead, before anything awaits it. */
+function readChunk(file: File, start: number, size: number): Promise<ArrayBuffer | Error> {
+  return readBlobAsArrayBuffer(file.slice(start, start + size)).catch((err: unknown) =>
+    err instanceof Error ? err : new Error('The file could not be read', { cause: err })
+  );
 }
 
 function errorMessage(err: unknown, fallback: string): string {
@@ -81,6 +93,8 @@ interface TransferStore {
   acceptOffer: (offerId: string, destination?: ReceiveDestination) => Promise<void>;
   rejectOffer: (offerId: string, reason?: string) => void;
   cancelTransfer: (fileId: string) => void;
+  /** The direct connection was lost: active offers wait until the channels open again. */
+  pauseTransfers: () => void;
   clearFinished: () => void;
   resetSessionTransfers: (clearAll?: boolean) => void;
   clearNotice: () => void;
@@ -88,16 +102,62 @@ interface TransferStore {
 
 type SetState = (fn: (state: TransferStore) => Partial<TransferStore>) => void;
 
+/** Why an offer stopped, told to a peer that asks about it later. */
+interface StopInfo {
+  reason: string;
+  code?: TransferStopCode;
+}
+
+/** The connection was lost and its channels have not opened again. */
+let isPaused = false;
+/** Counts lost connections, to notice one that happened during an await. */
+let pauseCount = 0;
+
 // --- Sender state -----------------------------------------------------------
 
 interface OutgoingOffer {
   offerId: string;
   files: File[];
   metadata: FileMetadata[];
+  /** Sent again if the connection is lost before the acceptance arrives. */
+  payload: TransferOfferPayload;
+  accepted: boolean;
+  /** File being sent. */
+  index: number;
+  /** Stops the send loop, which belongs to one connection. */
+  run: AbortController;
+  /** Set while waiting for the answer to `transfer_resume`. */
+  resumeTimer?: ReturnType<typeof setTimeout>;
 }
 
-/** The offer this side is sending. Set to null to stop the send loop. */
+/** The offer this side is sending. */
 let outgoingOffer: OutgoingOffer | null = null;
+/** Offers this side stopped in the current pair. Their `transfer_cancel` may have been lost with a connection. */
+const stoppedOutgoing = new Map<string, StopInfo>();
+
+/** Forgets the outgoing offer and stops its send loop. */
+function endOutgoingOffer(set: SetState): void {
+  if (!outgoingOffer) return;
+  outgoingOffer.run.abort();
+  clearTimeout(outgoingOffer.resumeTimer);
+  outgoingOffer = null;
+  set(() => ({ isSending: false }));
+}
+
+/** Tells the receiver that this side stopped an offer, now and again after a lost connection. */
+function cancelOutgoing(offerId: string, info: StopInfo): void {
+  stoppedOutgoing.set(offerId, info);
+  webrtcService.sendControl({ type: 'transfer_cancel', offerId, ...info });
+}
+
+/** Fails the file being sent and ends its batch on both sides. */
+function failOutgoing(set: SetState, offer: OutgoingOffer, error: string, errorKey?: TransferErrorKey): void {
+  const file = offer.metadata[offer.index];
+  logger.error(`[Transfer] Sending "${file?.name}" failed: ${error}`);
+  cancelOutgoing(offer.offerId, { reason: error });
+  if (file) failFileAndBatch(set, offer.offerId, file.id, error, errorKey);
+  endOutgoingOffer(set);
+}
 
 // --- Receiver state ---------------------------------------------------------
 
@@ -109,14 +169,28 @@ interface IncomingOffer {
   storageId: string;
   mode: StorageMode;
   destination: ReceiveDestination;
+  /** The connection was lost and the sender has not asked to continue yet. */
+  awaitingResume: boolean;
 }
 
+/** How an offer received in the current pair ended; the sender may ask after a lost connection. */
+type IncomingOutcome =
+  | { kind: 'finished'; fileCount: number }
+  | ({ kind: 'rejected' } & StopInfo)
+  | ({ kind: 'stopped' } & StopInfo);
+
+const incomingOutcomes = new Map<string, IncomingOutcome>();
 let incomingOffer: IncomingOffer | null = null;
 let activeWriter: IStorageWriter | null = null;
 let receivedBytesCurrentFile = 0;
 let pendingComplete: { fileId: string; totalBytes: number } | null = null;
 let trailingTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+let resumeRequestTimer: ReturnType<typeof setTimeout> | null = null;
+/** Set while a complete file is being stored. */
+let finalizing: Promise<void> | null = null;
+/** When, and from which byte, the current file started or resumed: the base of its speed. */
 let receiverStartTime = 0;
+let receiverStartBytes = 0;
 let lastUiUpdateTime = 0;
 let lastDiagLogTime = 0;
 
@@ -132,9 +206,20 @@ function clearTrailingTimer(): void {
   }
 }
 
-/** Stops receiving: aborts the writer and forgets the incoming offer. */
-async function resetReceiver(abortReason: string): Promise<void> {
+function clearResumeRequestTimer(): void {
+  if (resumeRequestTimer) {
+    clearTimeout(resumeRequestTimer);
+    resumeRequestTimer = null;
+  }
+}
+
+/** Stops receiving: aborts the writer and forgets the incoming offer, except how it ended. */
+async function resetReceiver(abortReason: string, code?: TransferStopCode): Promise<void> {
   clearTrailingTimer();
+  clearResumeRequestTimer();
+  if (incomingOffer) {
+    incomingOutcomes.set(incomingOffer.offerId, { kind: 'stopped', reason: abortReason, code });
+  }
   pendingComplete = null;
   receivedBytesCurrentFile = 0;
   incomingOffer = null;
@@ -174,6 +259,7 @@ function startReceivingFile(file: FileMetadata, writer: IStorageWriter): void {
   receivedBytesCurrentFile = 0;
   pendingComplete = null;
   receiverStartTime = performance.now();
+  receiverStartBytes = 0;
   lastUiUpdateTime = receiverStartTime;
   logger.debug(`[Transfer] Receiving "${file.name}" (${file.size} bytes)`);
 }
@@ -235,13 +321,24 @@ function failFileAndBatch(set: SetState, offerId: string, fileId: string, error:
   patchActiveOfferTransfers(set, offerId, { status: 'cancelled', error });
 }
 
-function progressPatch(transferred: number, total: number, startTime: number, now: number): Partial<TransferProgress> {
+function percentOf(transferred: number, total: number): number {
+  return total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : 100;
+}
+
+/** Speed is measured from `startTime`, when the file had `startBytes`. */
+function progressPatch(
+  transferred: number,
+  total: number,
+  startTime: number,
+  startBytes: number,
+  now: number
+): Partial<TransferProgress> {
   const elapsedSec = Math.max(0.1, (now - startTime) / 1000);
-  const avgSpeed = transferred / elapsedSec;
+  const avgSpeed = (transferred - startBytes) / elapsedSec;
   const remaining = Math.max(0, total - transferred);
   return {
     transferredBytes: transferred,
-    percent: total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : 100,
+    percent: percentOf(transferred, total),
     speedBytesPerSec: avgSpeed,
     etaSeconds: avgSpeed > 0 ? Math.ceil(remaining / avgSpeed) : 0,
   };
@@ -324,7 +421,7 @@ async function checkAndFinalizeReceiverFile(set: SetState): Promise<void> {
         logger.error(`[Transfer] ${error} for "${file.name}"`);
         webrtcService.sendControl({ type: 'file_ack', fileId: file.id, status: 'error', error });
         failFileAndBatch(set, offer.offerId, file.id, error);
-        void resetReceiver('Timeout waiting for trailing data');
+        void resetReceiver(error);
       }, TRAILING_DATA_TIMEOUT_MS);
     }
     return;
@@ -332,7 +429,21 @@ async function checkAndFinalizeReceiverFile(set: SetState): Promise<void> {
 
   clearTrailingTimer();
   pendingComplete = null;
+  finalizing = storeReceivedFile(set, offer, file, expectedBytes);
+  try {
+    await finalizing;
+  } finally {
+    finalizing = null;
+  }
+}
 
+/** Completes the current file, acknowledges it and prepares the next one. */
+async function storeReceivedFile(
+  set: SetState,
+  offer: IncomingOffer,
+  file: FileMetadata,
+  expectedBytes: number
+): Promise<void> {
   const writer = activeWriter;
   activeWriter = null;
   try {
@@ -350,7 +461,7 @@ async function checkAndFinalizeReceiverFile(set: SetState): Promise<void> {
     if (writer) {
       await writer.abort().catch((cleanupErr: unknown) => logger.warn('[Transfer] Could not delete the failed file:', cleanupErr));
     }
-    await resetReceiver('Storage error');
+    if (incomingOffer === offer) await resetReceiver(error, isDiskFull(err) ? 'disk_full' : undefined);
     return;
   }
 
@@ -359,7 +470,7 @@ async function checkAndFinalizeReceiverFile(set: SetState): Promise<void> {
     type: 'file_ack',
     fileId: file.id,
     status: 'ok',
-    bytesReceived: receivedBytesCurrentFile,
+    bytesReceived: expectedBytes,
   });
   const stored = writer instanceof OpfsWriter;
   patchTransfer(set, file.id, {
@@ -379,14 +490,89 @@ async function checkAndFinalizeReceiverFile(set: SetState): Promise<void> {
     });
   }
 
+  // The offer may have been cancelled while this file was being stored.
+  if (incomingOffer !== offer) return;
   offer.index++;
   const next = currentReceivingFile();
   if (next) {
     startReceivingFile(next, createWriter(offer, offer.index));
   } else {
+    incomingOutcomes.set(offer.offerId, { kind: 'finished', fileCount: offer.files.length });
+    clearResumeRequestTimer();
     incomingOffer = null;
     receivedBytesCurrentFile = 0;
   }
+}
+
+/** Receiver, after a new connection opens: the sender must ask to continue the offer. */
+function startResumeRequestTimer(set: SetState, offer: IncomingOffer): void {
+  clearResumeRequestTimer();
+  resumeRequestTimer = setTimeout(() => {
+    resumeRequestTimer = null;
+    void (async () => {
+      // A file being stored is complete: let it finish before ending the rest.
+      const pauses = pauseCount;
+      if (finalizing) await finalizing;
+      if (incomingOffer !== offer || !offer.awaitingResume || pauses !== pauseCount) return;
+      const error = 'The sender did not resume the transfer';
+      logger.error(`[Transfer] ${error}`);
+      webrtcService.sendControl({ type: 'transfer_cancel', offerId: offer.offerId, reason: error });
+      failFileAndBatch(set, offer.offerId, offer.files[offer.index].id, error);
+      await resetReceiver(error);
+    })();
+  }, RESUME_TIMEOUT_MS);
+}
+
+/** The sender is continuing the offer on this connection. */
+function settleResumeRequest(offer: IncomingOffer): void {
+  clearResumeRequestTimer();
+  offer.awaitingResume = false;
+  receiverStartTime = performance.now();
+  receiverStartBytes = receivedBytesCurrentFile;
+}
+
+/** Where the sender must continue an offer, or null if this side is not receiving it. */
+function receiverPosition(offerId: string): { fileIndex: number; offset: number } | null {
+  if (incomingOffer?.offerId === offerId) {
+    return { fileIndex: incomingOffer.index, offset: receivedBytesCurrentFile };
+  }
+  const outcome = incomingOutcomes.get(offerId);
+  return outcome?.kind === 'finished' ? { fileIndex: outcome.fileCount, offset: 0 } : null;
+}
+
+async function answerResume(offerId: string): Promise<void> {
+  const pauses = pauseCount;
+  if (incomingOffer?.offerId === offerId) settleResumeRequest(incomingOffer);
+  if (finalizing && incomingOffer?.offerId === offerId) {
+    const sendWait = () => webrtcService.sendControl({ type: 'transfer_resume_wait', offerId });
+    sendWait();
+    const waitTimer = setInterval(sendWait, RESUME_WAIT_INTERVAL_MS);
+    try {
+      await finalizing;
+    } finally {
+      clearInterval(waitTimer);
+    }
+    // The connection was lost again: the sender will ask on the next one.
+    if (pauses !== pauseCount) return;
+  }
+
+  const position = receiverPosition(offerId);
+  if (!position) {
+    const outcome = incomingOutcomes.get(offerId);
+    const info: StopInfo =
+      outcome && outcome.kind !== 'finished'
+        ? { reason: outcome.reason, code: outcome.code }
+        : { reason: 'Unknown transfer' };
+    webrtcService.sendControl({ type: 'transfer_cancel', offerId, ...info });
+    return;
+  }
+  logger.info(`[Transfer] Resuming offer ${offerId} at file ${position.fileIndex}, byte ${position.offset}`);
+  webrtcService.sendControl({
+    type: 'transfer_resume_ok',
+    offerId,
+    ...position,
+    agreedChunkSize: webrtcService.getMaxChunkSize(),
+  });
 }
 
 async function handleIncomingChunk(set: SetState, chunk: ArrayBuffer): Promise<void> {
@@ -403,7 +589,7 @@ async function handleIncomingChunk(set: SetState, chunk: ArrayBuffer): Promise<v
     logger.error(`[Transfer] ${error} ("${file.name}")`);
     webrtcService.sendControl({ type: 'transfer_cancel', offerId: offer.offerId, reason: error });
     failFileAndBatch(set, offer.offerId, file.id, error);
-    await resetReceiver('Protocol error');
+    await resetReceiver(error);
     return;
   }
 
@@ -418,7 +604,7 @@ async function handleIncomingChunk(set: SetState, chunk: ArrayBuffer): Promise<v
     lastUiUpdateTime = now;
     patchTransfer(set, file.id, {
       status: 'transferring',
-      ...progressPatch(receivedBytesCurrentFile, file.size, receiverStartTime, now),
+      ...progressPatch(receivedBytesCurrentFile, file.size, receiverStartTime, receiverStartBytes, now),
     });
   }
 
@@ -447,7 +633,7 @@ async function handleIncomingChunk(set: SetState, chunk: ArrayBuffer): Promise<v
       ...(diskFull ? { code: 'disk_full' as const } : {}),
     });
     failFileAndBatch(set, offer.offerId, file.id, error, diskFull ? 'diskFull' : undefined);
-    await resetReceiver('Storage error');
+    await resetReceiver(error, diskFull ? 'disk_full' : undefined);
     return;
   }
 
@@ -459,130 +645,172 @@ async function handleIncomingChunk(set: SetState, chunk: ArrayBuffer): Promise<v
 
 // --- Sender flow ------------------------------------------------------------
 
-function waitForAck(fileId: string): Promise<{ ok: true } | { ok: false; error: string }> {
+/** Waits for the receiver's answer about a file. Aborting `signal` ends the wait, and its time limit. */
+function waitForAck(fileId: string, signal: AbortSignal): Promise<{ ok: true } | { ok: false; error: string }> {
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
+    const finish = (result: { ok: true } | { ok: false; error: string }) => {
+      clearTimeout(timer);
       unsubscribe();
-      resolve({ ok: false, error: 'Timeout waiting for receiver acknowledgment' });
-    }, ACK_TIMEOUT_MS);
-
+      signal.removeEventListener('abort', onAbort);
+      resolve(result);
+    };
+    const onAbort = () => finish({ ok: false, error: 'Interrupted' });
+    const timer = setTimeout(
+      () => finish({ ok: false, error: 'Timeout waiting for receiver acknowledgment' }),
+      ACK_TIMEOUT_MS
+    );
     const unsubscribe = webrtcService.onControlMessage((msg) => {
       if (msg.type === 'file_ack' && msg.fileId === fileId) {
-        clearTimeout(timer);
-        unsubscribe();
-        resolve(msg.status === 'ok' ? { ok: true } : { ok: false, error: msg.error || 'Receiver reported a failure' });
-      } else if (msg.type === 'transfer_cancel') {
-        clearTimeout(timer);
-        unsubscribe();
-        resolve({ ok: false, error: msg.reason || 'Cancelled by peer' });
+        finish(msg.status === 'ok' ? { ok: true } : { ok: false, error: msg.error || 'Receiver reported a failure' });
       }
     });
+    signal.addEventListener('abort', onAbort);
   });
 }
 
-/** Sends one file. Returns false when the batch must stop. */
-async function sendFile(
-  set: SetState,
-  offer: OutgoingOffer,
-  index: number,
-  chunkSize: number
-): Promise<boolean> {
-  const file = offer.files[index];
-  const meta = offer.metadata[index];
-  // Each message carries the header, so the payload is smaller than the agreed chunk size.
-  const payloadSize = chunkSize - CHUNK_HEADER_BYTES;
-  const isActive = () => outgoingOffer === offer;
-  patchTransfer(set, meta.id, { status: 'transferring' });
-
-  let transferred = 0;
-  const startTime = performance.now();
-  let lastUiUpdate = startTime;
-
-  // Read one chunk ahead so disk reads overlap with sending.
-  let nextRead: Promise<ArrayBuffer> | null = file.size > 0 ? readBlobAsArrayBuffer(file.slice(0, payloadSize)) : null;
-
-  while (nextRead) {
-    const buffer = await nextRead;
-    if (!isActive()) return false;
-
-    const nextStart = transferred + buffer.byteLength;
-    nextRead = nextStart < file.size ? readBlobAsArrayBuffer(file.slice(nextStart, nextStart + payloadSize)) : null;
-
-    try {
-      await webrtcService.sendChunk(encodeChunk(index, transferred, buffer));
-    } catch (err) {
-      if (!isActive()) return false;
-      failFileAndBatch(set, offer.offerId, meta.id, errorMessage(err, 'Send error'));
-      return false;
-    }
-    transferred = nextStart;
-
-    const now = performance.now();
-    if (now - lastUiUpdate >= UI_UPDATE_INTERVAL_MS || transferred >= file.size) {
-      lastUiUpdate = now;
-      patchTransfer(set, meta.id, progressPatch(transferred, file.size, startTime, now));
-    }
-  }
-
-  try {
-    await webrtcService.waitForBufferedAmountZero(BUFFER_DRAIN_TIMEOUT_MS);
-  } catch (err) {
-    if (!isActive()) return false;
-    const error = errorMessage(err, 'Data channel did not drain');
-    webrtcService.sendControl({ type: 'transfer_cancel', offerId: offer.offerId, reason: error });
-    failFileAndBatch(set, offer.offerId, meta.id, error);
-    return false;
-  }
-  if (!isActive()) return false;
-
-  const ack = waitForAck(meta.id);
-  webrtcService.sendControl({ type: 'file_complete', fileId: meta.id, totalBytes: file.size });
-  const result = await ack;
-  if (!isActive()) return false;
-
-  if (!result.ok) {
-    // On timeout the receiver may still be waiting: tell it to stop.
-    webrtcService.sendControl({ type: 'transfer_cancel', offerId: offer.offerId, reason: result.error });
-    failFileAndBatch(set, offer.offerId, meta.id, result.error);
-    return false;
-  }
-
-  patchTransfer(set, meta.id, {
+function markFileSent(set: SetState, file: FileMetadata): void {
+  patchTransfer(set, file.id, {
     status: 'completed',
     transferredBytes: file.size,
     percent: 100,
     speedBytesPerSec: 0,
     etaSeconds: 0,
   });
+}
+
+/**
+ * Sends the current file of the offer from `startOffset`. Returns false when the send loop must stop:
+ * the offer ended, or the connection was lost and a new loop will continue from the receiver's position.
+ */
+async function sendFile(set: SetState, offer: OutgoingOffer, startOffset: number, chunkSize: number): Promise<boolean> {
+  const { index } = offer;
+  const { signal } = offer.run;
+  const file = offer.files[index];
+  const meta = offer.metadata[index];
+  // Each message carries the header, so the payload is smaller than the agreed chunk size.
+  const payloadSize = chunkSize - CHUNK_HEADER_BYTES;
+  patchTransfer(set, meta.id, {
+    status: 'transferring',
+    transferredBytes: startOffset,
+    percent: startOffset > 0 ? percentOf(startOffset, file.size) : 0,
+  });
+
+  /** A send error on a lost connection is an interruption: the recovery, or the end of the pair, decides what follows. */
+  const failUnlessInterrupted = (err: unknown, fallback: string) => {
+    if (signal.aborted || !webrtcService.isDataChannelReady()) return;
+    failOutgoing(set, offer, errorMessage(err, fallback));
+  };
+
+  let transferred = startOffset;
+  const startTime = performance.now();
+  let lastUiUpdate = startTime;
+
+  // Read one chunk ahead so disk reads overlap with sending.
+  let nextRead = transferred < file.size ? readChunk(file, transferred, payloadSize) : null;
+
+  while (nextRead) {
+    const buffer = await nextRead;
+    if (signal.aborted) return false;
+    if (buffer instanceof Error) {
+      failOutgoing(set, offer, `Failed to read the file: ${errorMessage(buffer, 'read error')}`, 'fileUnreadable');
+      return false;
+    }
+
+    const nextStart = transferred + buffer.byteLength;
+    nextRead = nextStart < file.size ? readChunk(file, nextStart, payloadSize) : null;
+
+    try {
+      await webrtcService.sendChunk(encodeChunk(index, transferred, buffer));
+    } catch (err) {
+      failUnlessInterrupted(err, 'Send error');
+      return false;
+    }
+    if (signal.aborted) return false;
+    transferred = nextStart;
+
+    const now = performance.now();
+    if (now - lastUiUpdate >= UI_UPDATE_INTERVAL_MS || transferred >= file.size) {
+      lastUiUpdate = now;
+      patchTransfer(set, meta.id, progressPatch(transferred, file.size, startTime, startOffset, now));
+    }
+  }
+
+  try {
+    await webrtcService.waitForBufferedAmountZero(BUFFER_DRAIN_TIMEOUT_MS);
+  } catch (err) {
+    failUnlessInterrupted(err, 'Data channel did not drain');
+    return false;
+  }
+  if (signal.aborted) return false;
+
+  const ack = waitForAck(meta.id, signal);
+  webrtcService.sendControl({ type: 'file_complete', fileId: meta.id, totalBytes: file.size });
+  const result = await ack;
+  if (signal.aborted) return false;
+
+  if (!result.ok) {
+    // On timeout the receiver may still be waiting: failing the offer tells it to stop.
+    failOutgoing(set, offer, result.error);
+    return false;
+  }
+
+  markFileSent(set, meta);
   return true;
 }
 
-async function startSendingFiles(set: SetState, offer: OutgoingOffer, agreedChunkSize?: number): Promise<void> {
+/** Sends the offer's files from a position, on the current connection. */
+async function startSendingFiles(
+  set: SetState,
+  offer: OutgoingOffer,
+  agreedChunkSize?: number,
+  position = { fileIndex: 0, offset: 0 }
+): Promise<void> {
+  const run = new AbortController();
+  offer.run = run;
+  offer.index = position.fileIndex;
+
   const chunkSize = Math.min(agreedChunkSize || webrtcService.getMaxChunkSize(), webrtcService.getMaxChunkSize());
   if (chunkSize <= CHUNK_HEADER_BYTES) {
     // No room for a payload: the send loop would never advance.
-    const error = `Agreed chunk size ${chunkSize} is too small`;
-    logger.error(`[Transfer] ${error}`);
-    webrtcService.sendControl({ type: 'transfer_cancel', offerId: offer.offerId, reason: error });
-    if (offer.metadata[0]) failFileAndBatch(set, offer.offerId, offer.metadata[0].id, error);
-    if (outgoingOffer === offer) {
-      outgoingOffer = null;
-      set(() => ({ isSending: false }));
-    }
+    failOutgoing(set, offer, `Agreed chunk size ${chunkSize} is too small`);
     return;
   }
   patchActiveOfferTransfers(set, offer.offerId, { status: 'queued' });
-  try {
-    for (let i = 0; i < offer.files.length; i++) {
-      const ok = await sendFile(set, offer, i, chunkSize);
-      if (!ok) return;
-    }
-  } finally {
-    if (outgoingOffer === offer) {
-      outgoingOffer = null;
-      set(() => ({ isSending: false }));
-    }
+  let { offset } = position;
+  while (offer.index < offer.files.length) {
+    if (!(await sendFile(set, offer, offset, chunkSize)) || run.signal.aborted) return;
+    offer.index++;
+    offset = 0;
   }
+  endOutgoingOffer(set);
+}
+
+/** Sender, on a new connection: asks the receiver where to continue. */
+function requestResume(set: SetState, offer: OutgoingOffer): void {
+  webrtcService.sendControl({ type: 'transfer_resume', offerId: offer.offerId });
+  extendResumeWait(set, offer);
+}
+
+function extendResumeWait(set: SetState, offer: OutgoingOffer): void {
+  clearTimeout(offer.resumeTimer);
+  offer.resumeTimer = setTimeout(
+    () => failOutgoing(set, offer, 'The receiver did not answer the request to resume'),
+    RESUME_TIMEOUT_MS
+  );
+}
+
+function resumeSending(set: SetState, offer: OutgoingOffer, answer: TransferResumeOkControlMessage): void {
+  clearTimeout(offer.resumeTimer);
+  offer.resumeTimer = undefined;
+  const { fileIndex, offset, agreedChunkSize } = answer;
+  const maxOffset = offer.files[fileIndex]?.size ?? 0;
+  if (fileIndex > offer.files.length || offset > maxOffset) {
+    failOutgoing(set, offer, `Invalid resume position: file ${fileIndex}, byte ${offset}`);
+    return;
+  }
+  // The receiver has stored every file before its position, even if the acknowledgment was lost.
+  for (const file of offer.metadata.slice(0, fileIndex)) markFileSent(set, file);
+  void startSendingFiles(set, offer, agreedChunkSize, { fileIndex, offset });
 }
 
 // --- Store ------------------------------------------------------------------
@@ -599,10 +827,7 @@ export const useTransferStore = create<TransferStore>((set, get) => {
     if (get().pendingOffer?.offerId === offerId) {
       set({ pendingOffer: null, offerStorage: null });
     }
-    if (outgoingOffer?.offerId === offerId) {
-      outgoingOffer = null;
-      set({ isSending: false });
-    }
+    if (outgoingOffer?.offerId === offerId) endOutgoingOffer(set);
     if (incomingOffer?.offerId === offerId) {
       await resetReceiver(reason);
     }
@@ -624,10 +849,64 @@ export const useTransferStore = create<TransferStore>((set, get) => {
     return storage;
   };
 
+  const sendAccept = (offerId: string, senderMax?: number): boolean => {
+    const localMax = webrtcService.getMaxChunkSize();
+    return webrtcService.sendControl({
+      type: 'file_accept',
+      offerId,
+      agreedChunkSize: Math.min(localMax, senderMax || localMax),
+      protocolVersion: TRANSFER_PROTOCOL_VERSION,
+    });
+  };
+
+  const sendReject = (offerId: string, info: StopInfo) => {
+    incomingOutcomes.set(offerId, { kind: 'rejected', ...info });
+    webrtcService.sendControl({ type: 'file_reject', offerId, ...info });
+  };
+
+  /**
+   * Handles an offer that the sender repeats because it got no answer before the connection was lost.
+   * Returns false if the offer is new.
+   */
+  const repeatOfferAnswer = (offer: TransferOfferPayload): boolean => {
+    const { offerId } = offer;
+    if (get().pendingOffer?.offerId === offerId) return true;
+    if (incomingOffer?.offerId === offerId) {
+      settleResumeRequest(incomingOffer);
+      sendAccept(offerId, offer.supportedMaxChunkSize);
+      return true;
+    }
+    const outcome = incomingOutcomes.get(offerId);
+    if (!outcome) return false;
+    if (outcome.kind === 'finished') {
+      logger.warn(`[Transfer] Ignored a repeated offer that is already finished: ${offerId}`);
+    } else {
+      const { reason, code } = outcome;
+      webrtcService.sendControl({ type: outcome.kind === 'rejected' ? 'file_reject' : 'transfer_cancel', offerId, reason, code });
+    }
+    return true;
+  };
+
+  /** A new connection replaced a lost one: settles with the peer every offer that the loss left open. */
+  const handleChannelsOpen = () => {
+    if (!isPaused) return;
+    isPaused = false;
+    for (const [offerId, info] of stoppedOutgoing) {
+      webrtcService.sendControl({ type: 'transfer_cancel', offerId, ...info });
+    }
+    if (outgoingOffer?.accepted) {
+      requestResume(set, outgoingOffer);
+    } else if (outgoingOffer) {
+      const offer = { ...outgoingOffer.payload, supportedMaxChunkSize: webrtcService.getMaxChunkSize() };
+      webrtcService.sendControl({ type: 'file_offer', offer });
+    }
+    if (incomingOffer?.awaitingResume) startResumeRequestTimer(set, incomingOffer);
+  };
+
   /** Rejects an offer from a build with another protocol version, and shows why. */
   const rejectIncompatibleOffer = (offer: TransferOfferPayload) => {
     logger.warn(`[Transfer] Offer ${offer.offerId} uses protocol version ${offer.protocolVersion ?? 1}, expected ${TRANSFER_PROTOCOL_VERSION}`);
-    webrtcService.sendControl({ type: 'file_reject', offerId: offer.offerId, reason: VERSION_MISMATCH_REASON, code: 'protocol_version' });
+    sendReject(offer.offerId, { reason: VERSION_MISMATCH_REASON, code: 'protocol_version' });
     const rows = offerRows(offer.offerId, offer.files, 'download', {
       status: 'failed',
       error: VERSION_MISMATCH_REASON,
@@ -640,10 +919,11 @@ export const useTransferStore = create<TransferStore>((set, get) => {
     switch (msg.type) {
       case 'file_offer':
         logger.debug('[Transfer] Offer received:', msg.offer.offerId, msg.offer.files.length, 'files');
+        if (repeatOfferAnswer(msg.offer)) break;
         if (!checkOfferLimits(msg.offer)) {
           // No rows: the offer may list too many files to show.
           logger.warn(`[Transfer] Rejected offer ${msg.offer.offerId}: outside the offer limits`);
-          webrtcService.sendControl({ type: 'file_reject', offerId: msg.offer.offerId, reason: INVALID_OFFER_REASON, code: 'invalid_offer' });
+          sendReject(msg.offer.offerId, { reason: INVALID_OFFER_REASON, code: 'invalid_offer' });
           set({ notice: 'invalidOffer' });
           break;
         }
@@ -656,27 +936,21 @@ export const useTransferStore = create<TransferStore>((set, get) => {
         break;
 
       case 'file_accept':
-        if (outgoingOffer?.offerId !== msg.offerId) break;
+        // A receiver that got the offer twice also accepts it twice.
+        if (outgoingOffer?.offerId !== msg.offerId || outgoingOffer.accepted) break;
         if (msg.protocolVersion !== TRANSFER_PROTOCOL_VERSION) {
           // An older receiver would write the chunk headers into the file: send nothing.
           logger.warn(`[Transfer] Receiver uses protocol version ${msg.protocolVersion ?? 1}, expected ${TRANSFER_PROTOCOL_VERSION}`);
-          webrtcService.sendControl({
-            type: 'transfer_cancel',
-            offerId: msg.offerId,
-            reason: VERSION_MISMATCH_REASON,
-            code: 'protocol_version',
-          });
+          cancelOutgoing(msg.offerId, { reason: VERSION_MISMATCH_REASON, code: 'protocol_version' });
           await cancelOfferLocally(msg.offerId, VERSION_MISMATCH_REASON, 'protocolVersionMismatch');
           break;
         }
+        outgoingOffer.accepted = true;
         void startSendingFiles(set, outgoingOffer, msg.agreedChunkSize);
         break;
 
       case 'file_reject': {
-        if (outgoingOffer?.offerId === msg.offerId) {
-          outgoingOffer = null;
-          set({ isSending: false });
-        }
+        if (outgoingOffer?.offerId === msg.offerId) endOutgoingOffer(set);
         const errorKey = stopCodeErrorKey(msg.code);
         patchActiveOfferTransfers(set, msg.offerId, {
           status: errorKey ? 'failed' : 'cancelled',
@@ -702,6 +976,18 @@ export const useTransferStore = create<TransferStore>((set, get) => {
         logger.info('[Transfer] Peer cancelled offer', msg.offerId, msg.reason);
         await cancelOfferLocally(msg.offerId, msg.reason || 'Cancelled by peer', stopCodeErrorKey(msg.code));
         break;
+
+      case 'transfer_resume':
+        await answerResume(msg.offerId);
+        break;
+
+      case 'transfer_resume_wait':
+        if (outgoingOffer?.offerId === msg.offerId && outgoingOffer.resumeTimer) extendResumeWait(set, outgoingOffer);
+        break;
+
+      case 'transfer_resume_ok':
+        if (outgoingOffer?.offerId === msg.offerId && outgoingOffer.resumeTimer) resumeSending(set, outgoingOffer, msg);
+        break;
     }
   };
 
@@ -720,7 +1006,9 @@ export const useTransferStore = create<TransferStore>((set, get) => {
       // Listeners return their promise so callers (and tests) can await processing.
       const unsubControl = webrtcService.onControlMessage((msg) => handleControlMessage(msg));
       const unsubBinary = webrtcService.onBinaryChunk((chunk) => handleIncomingChunk(set, chunk));
+      const unsubChannels = webrtcService.onChannelsOpen(handleChannelsOpen);
       return () => {
+        unsubChannels();
         unsubControl();
         unsubBinary();
       };
@@ -772,7 +1060,7 @@ export const useTransferStore = create<TransferStore>((set, get) => {
         return;
       }
 
-      outgoingOffer = { offerId, files, metadata };
+      outgoingOffer = { offerId, files, metadata, payload: offer, accepted: false, index: 0, run: new AbortController() };
       set((state) => ({ isSending: true, transfers: { ...state.transfers, ...initialTransfers } }));
     },
 
@@ -789,6 +1077,7 @@ export const useTransferStore = create<TransferStore>((set, get) => {
         storageId: generateUUID(),
         mode: storage.mode,
         destination,
+        awaitingResume: false,
       };
       // Open the first file before accepting: if that fails the offer stays pending and the caller shows the error.
       const writer = offer.files.length > 0 ? createWriter(offer, 0) : null;
@@ -816,25 +1105,45 @@ export const useTransferStore = create<TransferStore>((set, get) => {
       const initialTransfers = offerRows(offerId, offer.files, 'download', { status: 'queued' });
       set((state) => ({ pendingOffer: null, offerStorage: null, transfers: { ...state.transfers, ...initialTransfers } }));
 
-      const localMax = webrtcService.getMaxChunkSize();
-      webrtcService.sendControl({
-        type: 'file_accept',
-        offerId,
-        agreedChunkSize: Math.min(localMax, pendingOffer.supportedMaxChunkSize || localMax),
-        protocolVersion: TRANSFER_PROTOCOL_VERSION,
-      });
+      // Accepted without a connection: the sender repeats the offer on the next one.
+      offer.awaitingResume = !sendAccept(offerId, pendingOffer.supportedMaxChunkSize);
     },
 
     rejectOffer: (offerId: string, reason = 'Declined by peer') => {
       set({ pendingOffer: null, offerStorage: null });
-      webrtcService.sendControl({ type: 'file_reject', offerId, reason });
+      sendReject(offerId, { reason });
     },
 
     cancelTransfer: (fileId: string) => {
       const transfer = get().transfers[fileId];
       if (!transfer) return;
-      webrtcService.sendControl({ type: 'transfer_cancel', offerId: transfer.offerId, reason: 'Cancelled by peer' });
-      void cancelOfferLocally(transfer.offerId, 'Cancelled');
+      const { offerId, direction } = transfer;
+      if (direction === 'upload') {
+        cancelOutgoing(offerId, { reason: 'Cancelled by peer' });
+      } else {
+        webrtcService.sendControl({ type: 'transfer_cancel', offerId, reason: 'Cancelled by peer' });
+      }
+      void cancelOfferLocally(offerId, 'Cancelled');
+    },
+
+    pauseTransfers: () => {
+      isPaused = true;
+      pauseCount++;
+      const noSpeed = { speedBytesPerSec: 0, etaSeconds: 0 };
+      if (outgoingOffer) {
+        patchActiveOfferTransfers(set, outgoingOffer.offerId, noSpeed);
+        outgoingOffer.run.abort();
+        clearTimeout(outgoingOffer.resumeTimer);
+        outgoingOffer.resumeTimer = undefined;
+      }
+      if (incomingOffer) {
+        patchActiveOfferTransfers(set, incomingOffer.offerId, noSpeed);
+        clearTrailingTimer();
+        clearResumeRequestTimer();
+        // The sender repeats file_complete after it resumes.
+        pendingComplete = null;
+        incomingOffer.awaitingResume = true;
+      }
     },
 
     clearFinished: () => {
@@ -851,8 +1160,13 @@ export const useTransferStore = create<TransferStore>((set, get) => {
     },
 
     resetSessionTransfers: (clearAll = true) => {
-      outgoingOffer = null;
+      endOutgoingOffer(set);
       void resetReceiver('Session terminated');
+      // Offers belong to the pair.
+      stoppedOutgoing.clear();
+      incomingOutcomes.clear();
+      isPaused = false;
+      pauseCount++;
 
       if (clearAll) {
         set({ pendingOffer: null, offerStorage: null, transfers: {}, isSending: false, notice: null });

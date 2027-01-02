@@ -23,7 +23,8 @@ export type TransferErrorKey =
   | 'diskFull'
   | 'peerDiskFull'
   | 'invalidOffer'
-  | 'tooManyFiles';
+  | 'tooManyFiles'
+  | 'fileUnreadable';
 
 export interface FileMetadata {
   id: string;
@@ -52,7 +53,10 @@ export type ControlMessageType =
   | 'file_reject'
   | 'file_complete'
   | 'file_ack'
-  | 'transfer_cancel';
+  | 'transfer_cancel'
+  | 'transfer_resume'
+  | 'transfer_resume_wait'
+  | 'transfer_resume_ok';
 
 export interface FileOfferControlMessage {
   type: 'file_offer';
@@ -95,13 +99,38 @@ export interface TransferCancelControlMessage {
   code?: TransferStopCode;
 }
 
+/** Sender, on a new connection: asks where to continue an accepted offer. */
+export interface TransferResumeControlMessage {
+  type: 'transfer_resume';
+  offerId: string;
+}
+
+/** Receiver: still storing a file, so the answer will take longer. Repeated until `transfer_resume_ok`. */
+export interface TransferResumeWaitControlMessage {
+  type: 'transfer_resume_wait';
+  offerId: string;
+}
+
+/** Receiver: has every file before `fileIndex` and `offset` bytes of that one. */
+export interface TransferResumeOkControlMessage {
+  type: 'transfer_resume_ok';
+  offerId: string;
+  /** Equal to the number of files when the offer is finished. */
+  fileIndex: number;
+  offset: number;
+  agreedChunkSize: number;
+}
+
 export type ControlMessage =
   | FileOfferControlMessage
   | FileAcceptControlMessage
   | FileRejectControlMessage
   | FileCompleteControlMessage
   | FileAckControlMessage
-  | TransferCancelControlMessage;
+  | TransferCancelControlMessage
+  | TransferResumeControlMessage
+  | TransferResumeWaitControlMessage
+  | TransferResumeOkControlMessage;
 
 export interface TransferProgress {
   fileId: string;

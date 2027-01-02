@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi, afterEach, type MockInstance } from 'vitest';
 import { MockRTCPeerConnection, MockRTCDataChannel } from './mocks/webrtc.mock';
 import { WebRTCService } from '../src/services/webrtc.service';
 import { signalingService } from '../src/services/signaling.service';
@@ -40,7 +40,7 @@ describe('WebRTCService State Machine & Channels (FE-RTC)', () => {
     expect(sendSignalSpy).toHaveBeenCalledWith({
       type: 'signal',
       signalType: 'offer',
-      payload: { type: 'offer', sdp: 'mock-offer-sdp' },
+      payload: { type: 'offer', sdp: 'mock-offer-sdp', attempt: 1 },
     });
   });
 
@@ -269,5 +269,130 @@ describe('WebRTCService State Machine & Channels (FE-RTC)', () => {
       'Timeout waiting for data channel buffer to drain'
     );
   });
-});
 
+  describe('connection attempts', () => {
+    const signal = (body: unknown) => (service as any).handleRemoteSignal(body) as Promise<void>;
+    const offer = (attempt?: number) => signal({ signalType: 'offer', payload: { type: 'offer', sdp: 'remote', attempt } });
+    const answer = (attempt?: number) => signal({ signalType: 'answer', payload: { type: 'answer', sdp: 'remote', attempt } });
+    const candidate = (attempt?: number) =>
+      signal({ signalType: 'ice-candidate', payload: { candidate: 'candidate:1', sdpMid: '0', sdpMLineIndex: 0, attempt } });
+    let send: MockInstance<typeof signalingService.send>;
+
+    beforeEach(() => {
+      send = vi.spyOn(signalingService, 'send').mockImplementation(() => true);
+    });
+
+    const openChannels = () => {
+      const [control, data] = mockPc.createdChannels;
+      control.simulateOpen();
+      data.simulateOpen();
+      return { control, data };
+    };
+
+    it('FE-RTC-15: late events and chunks of a closed connection reach no listener', async () => {
+      const listener = vi.fn();
+      service.onBinaryChunk(listener);
+      service.onControlMessage(listener);
+      service.onStateChange(listener);
+      service.onChannelsClosed(listener);
+      await service.startPair(true);
+      const old = mockPc;
+      const { control, data } = openChannels();
+
+      service.closeConnection();
+      data.simulateMessage(new ArrayBuffer(4));
+      control.simulateMessage(JSON.stringify({ type: 'transfer_resume', offerId: 'o' }));
+      data.close();
+      old.simulateConnectionState('failed');
+
+      expect(listener).not.toHaveBeenCalled();
+    });
+
+    it('FE-RTC-16: reports once when both channels are open, and when one closes unexpectedly', async () => {
+      const opened = vi.fn();
+      const closed = vi.fn();
+      service.onChannelsOpen(opened);
+      service.onChannelsClosed(closed);
+      await service.startPair(true);
+      const [control, data] = mockPc.createdChannels;
+
+      control.simulateOpen();
+      expect(opened).not.toHaveBeenCalled();
+      data.simulateOpen();
+      expect(opened).toHaveBeenCalledTimes(1);
+
+      control.close();
+      expect(closed).toHaveBeenCalledTimes(1);
+    });
+
+    it('FE-RTC-17: a late answer and a late candidate do not touch the current attempt', async () => {
+      await service.startPair(true);
+      await service.reconnect();
+      expect(send).toHaveBeenLastCalledWith(
+        expect.objectContaining({ signalType: 'offer', payload: expect.objectContaining({ attempt: 2 }) })
+      );
+
+      await answer(1);
+      await answer();
+      await candidate(1);
+      expect(mockPc.setRemoteDescription).not.toHaveBeenCalled();
+      expect((service as any).pendingCandidates).toEqual([]);
+
+      await answer(2);
+      await candidate(2);
+      expect(mockPc.setRemoteDescription).toHaveBeenCalledTimes(1);
+      expect(mockPc.addIceCandidate).toHaveBeenCalledTimes(1);
+    });
+
+    it('FE-RTC-18: an offer received while the connection still looks connected replaces it', async () => {
+      await service.startPair(false);
+      await offer(1);
+      const first = mockPc;
+      first.simulateConnectionState('connected');
+
+      await offer(2);
+
+      expect(mockPc).not.toBe(first);
+      expect(first.close).toHaveBeenCalled();
+      expect(mockPc.setRemoteDescription).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenLastCalledWith({
+        type: 'signal',
+        signalType: 'answer',
+        payload: { type: 'answer', sdp: 'mock-answer-sdp', attempt: 2 },
+      });
+    });
+
+    it('FE-RTC-19: an offer starts a connection after closeConnection, but not after close', async () => {
+      await service.startPair(false);
+      await offer(1);
+      service.closeConnection();
+      await offer(2);
+      expect(globalThis.RTCPeerConnection).toHaveBeenCalledTimes(2);
+
+      service.close();
+      await offer(3);
+      expect(globalThis.RTCPeerConnection).toHaveBeenCalledTimes(2);
+    });
+
+    it('FE-RTC-20: a description that fails on a replaced connection reports no error', async () => {
+      const onError = vi.fn();
+      service.onError(onError);
+      await service.startPair(false);
+      let rejectDescription: (err: Error) => void = () => {};
+      mockPc.setRemoteDescription.mockReturnValueOnce(new Promise((_, reject) => (rejectDescription = reject)));
+      const first = offer(1);
+      await offer(2);
+
+      rejectDescription(new Error('closed'));
+      await first;
+
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('FE-RTC-21: signals without an attempt number belong to the first attempt', async () => {
+      await service.startPair(true);
+      await answer();
+      expect(mockPc.setRemoteDescription).toHaveBeenCalledTimes(1);
+    });
+  });
+});

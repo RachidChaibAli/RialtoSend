@@ -1,5 +1,12 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { useConnectionStore, WEBRTC_DISCONNECT_GRACE_MS } from '../src/stores/useConnectionStore';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
+import {
+  RECONNECTING_NOTICE_DELAY_MS,
+  RECOVERY_ATTEMPT_MS,
+  RECOVERY_SILENCE_MS,
+  RECOVERY_TIMEOUT_MS,
+  useConnectionStore,
+  WEBRTC_DISCONNECT_GRACE_MS,
+} from '../src/stores/useConnectionStore';
 import { signalingService } from '../src/services/signaling.service';
 import { webrtcService } from '../src/services/webrtc.service';
 import { useTransferStore } from '../src/stores/useTransferStore';
@@ -30,6 +37,18 @@ function emitWebrtcState(state: RTCPeerConnectionState): void {
   }
 }
 
+function emitChannelsClosed(): void {
+  for (const listener of (webrtcService as unknown as { channelsClosedListeners: Set<() => void> }).channelsClosedListeners) {
+    listener();
+  }
+}
+
+function emitSocketOpen(): void {
+  for (const listener of (signalingService as unknown as { statusListeners: Set<Listener<'connected'>> }).statusListeners) {
+    listener('connected');
+  }
+}
+
 function emitWebrtcError(error: Error): void {
   for (const listener of (webrtcService as unknown as { errorListeners: Set<Listener<Error>> }).errorListeners) {
     listener(error);
@@ -43,7 +62,9 @@ describe('ConnectionStore (FE-CON)', () => {
     vi.restoreAllMocks();
     vi.spyOn(signalingService, 'connect').mockImplementation(() => {});
     vi.spyOn(webrtcService, 'startPair').mockResolvedValue(undefined);
+    vi.spyOn(webrtcService, 'reconnect').mockResolvedValue(undefined);
     vi.spyOn(webrtcService, 'close').mockImplementation(() => {});
+    vi.spyOn(webrtcService, 'closeConnection').mockImplementation(() => {});
     useConnectionStore.setState({
       connectionState: 'connected',
       pairState: 'idle',
@@ -103,14 +124,14 @@ describe('ConnectionStore (FE-CON)', () => {
     expect(state.error).toBe('p2pFailed');
   });
 
-  it('FE-CON-05: WebRTC failing after it connected reports connectionLost', () => {
+  it('FE-CON-05: WebRTC failing after it connected keeps the pair', () => {
     vi.spyOn(signalingService, 'send').mockReturnValue(true);
     emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#7741', initiator: true, pairToken: 't' });
     emitWebrtcState('connected');
 
     emitWebrtcState('failed');
 
-    expect(useConnectionStore.getState().error).toBe('connectionLost');
+    expect(useConnectionStore.getState()).toMatchObject({ pairState: 'paired', error: null, reconnecting: true });
   });
 
   function seedTransfers(): void {
@@ -136,7 +157,7 @@ describe('ConnectionStore (FE-CON)', () => {
 
   it.each([
     ['peer_disconnected', () => emitServerMessage({ type: 'peer_disconnected', message: 'Peer left' })],
-    ['WebRTC failed', () => emitWebrtcState('failed')],
+    ['pair_resume_failed', () => emitServerMessage({ type: 'pair_resume_failed' })],
   ])('FE-CON-09: on %s active transfers are failed and finished ones are kept', (_label, endPair) => {
     vi.spyOn(signalingService, 'send').mockReturnValue(true);
     emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#7741', initiator: true, pairToken: 't' });
@@ -345,12 +366,15 @@ describe('ConnectionStore (FE-CON)', () => {
       expectKept();
     });
 
-    it('FE-CON-20: WebRTC lost while offline ends the pair, and failed retries keep the error', () => {
+    it('FE-CON-20: WebRTC lost while offline ends the pair after the time limit, and failed retries keep the error', () => {
       vi.useFakeTimers();
       emitWebrtcState('connected');
       emitSocketClose(1006);
       emitWebrtcState('disconnected');
-      vi.advanceTimersByTime(WEBRTC_DISCONNECT_GRACE_MS);
+      vi.advanceTimersByTime(WEBRTC_DISCONNECT_GRACE_MS + RECOVERY_TIMEOUT_MS - 1);
+      expect(useConnectionStore.getState().pairState).toBe('paired');
+      expect(webrtcService.reconnect).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
       expectEnded('connectionLost');
 
       emitSocketClose(1006);
@@ -395,5 +419,215 @@ describe('ConnectionStore (FE-CON)', () => {
     dispose();
     window.dispatchEvent(new Event('online'));
     expect(available).toHaveBeenCalledTimes(1);
+  });
+
+  describe('recovery of a lost direct connection (FE-REC)', () => {
+    let send: MockInstance<typeof signalingService.send>;
+    let replaceSocket: ReturnType<typeof vi.spyOn>;
+    const state = () => useConnectionStore.getState();
+    const attempts = () => vi.mocked(webrtcService.reconnect).mock.calls.length;
+    const peerSignal = (signalType: 'offer' | 'answer') =>
+      emitServerMessage({ type: 'signal', fromSessionId: 'b', signalType, payload: { type: signalType, sdp: 'x', attempt: 2 } });
+
+    function connect(initiator: boolean): void {
+      emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#774105', initiator, pairToken: 't' });
+      emitWebrtcState('connected');
+      seedTransfers();
+    }
+
+    function expectKept(): void {
+      expect(state().pairState).toBe('paired');
+      expect(state().error).toBeNull();
+      expect(useTransferStore.getState().transfers.active.status).toBe('transferring');
+      expect(send).not.toHaveBeenCalledWith({ type: 'leave_pair' });
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      send = vi.spyOn(signalingService, 'send').mockReturnValue(true);
+      replaceSocket = vi.spyOn(signalingService, 'replaceSocket').mockReturnValue(true);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      useTransferStore.getState().resetSessionTransfers(true);
+    });
+
+    it('FE-REC-01: the initiator starts an attempt after the grace period, and recovers', () => {
+      connect(true);
+      const pause = vi.spyOn(useTransferStore.getState(), 'pauseTransfers');
+      emitWebrtcState('disconnected');
+      vi.advanceTimersByTime(WEBRTC_DISCONNECT_GRACE_MS - 1);
+      expect(attempts()).toBe(0);
+      expect(pause).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(attempts()).toBe(1);
+      expect(pause).toHaveBeenCalledTimes(1);
+
+      emitWebrtcState('connecting');
+      emitWebrtcState('connected');
+      expect(state()).toMatchObject({ reconnecting: false, showReconnecting: false });
+      vi.advanceTimersByTime(RECOVERY_TIMEOUT_MS * 2);
+      expect(attempts()).toBe(1);
+      expect(replaceSocket).not.toHaveBeenCalled();
+      expectKept();
+    });
+
+    it.each([
+      ['failed', () => emitWebrtcState('failed')],
+      ['closed channels', emitChannelsClosed],
+    ])('FE-REC-02: %s starts the recovery at once', (_label, lose) => {
+      connect(true);
+      lose();
+      expect(attempts()).toBe(1);
+      expectKept();
+    });
+
+    it('FE-REC-03: attempts repeat every 10 s, and at once when one fails', () => {
+      connect(true);
+      emitWebrtcState('failed');
+      peerSignal('answer');
+      vi.advanceTimersByTime(RECOVERY_ATTEMPT_MS);
+      expect(attempts()).toBe(2);
+      vi.advanceTimersByTime(RECOVERY_ATTEMPT_MS / 2);
+      emitWebrtcState('failed');
+      expect(attempts()).toBe(3);
+      vi.advanceTimersByTime(RECOVERY_ATTEMPT_MS - 1);
+      expect(attempts()).toBe(3);
+      vi.advanceTimersByTime(1);
+      expect(attempts()).toBe(4);
+      expectKept();
+    });
+
+    it('FE-REC-04: the other client closes its connection and waits for an offer', () => {
+      connect(false);
+      emitWebrtcState('failed');
+      expect(webrtcService.closeConnection).toHaveBeenCalledTimes(1);
+      peerSignal('offer');
+      emitWebrtcState('failed');
+      vi.advanceTimersByTime(RECOVERY_ATTEMPT_MS * 2);
+      expect(attempts()).toBe(0);
+      expectKept();
+      emitWebrtcState('connected');
+      expect(state().reconnecting).toBe(false);
+    });
+
+    it('FE-REC-05: an offer before this side notices the loss starts the recovery without closing the new connection', () => {
+      connect(false);
+      const pause = vi.spyOn(useTransferStore.getState(), 'pauseTransfers');
+      peerSignal('offer');
+      expect(state().reconnecting).toBe(true);
+      expect(pause).toHaveBeenCalledTimes(1);
+      expect(webrtcService.closeConnection).not.toHaveBeenCalled();
+    });
+
+    it('FE-REC-06: without a socket no attempt is made until pair_resumed', () => {
+      connect(true);
+      emitSocketClose(1006);
+      emitWebrtcState('failed');
+      vi.advanceTimersByTime(RECOVERY_ATTEMPT_MS * 2);
+      expect(attempts()).toBe(0);
+
+      emitSocketOpen();
+      emitServerMessage({ type: 'pair_resumed', peerId: 'b', peerDisplayName: 'Blue Mango#774105' });
+      expect(attempts()).toBe(1);
+      expectKept();
+    });
+
+    it.each([
+      [true, 1],
+      [false, 0],
+    ])('FE-REC-07: pair_resumed ends the grace period (initiator=%s)', (initiator, expected) => {
+      connect(initiator);
+      emitWebrtcState('disconnected');
+      emitServerMessage({ type: 'pair_resumed', peerId: 'b2', peerDisplayName: 'Blue Mango#774105' });
+      expect(webrtcService.closeConnection).toHaveBeenCalledTimes(1);
+      expect(attempts()).toBe(expected);
+    });
+
+    it.each([true, false])('FE-REC-08: after 60 s the pair ends with connectionLost (initiator=%s)', (initiator) => {
+      connect(initiator);
+      emitWebrtcState('failed');
+      vi.advanceTimersByTime(RECOVERY_TIMEOUT_MS - 1);
+      expectKept();
+      vi.advanceTimersByTime(1);
+      expect(send).toHaveBeenCalledWith({ type: 'leave_pair' });
+      expect(state()).toMatchObject({ pairState: 'idle', error: 'connectionLost', reconnecting: false });
+      expect(useTransferStore.getState().transfers.active.status).toBe('failed');
+      const made = attempts();
+      vi.advanceTimersByTime(RECOVERY_TIMEOUT_MS);
+      expect(attempts()).toBe(made);
+    });
+
+    it.each([
+      ['the peer leaves', 'peerDisconnected', () => emitServerMessage({ type: 'peer_disconnected', message: 'left' })],
+      ['the user leaves', null, () => useConnectionStore.getState().leavePair()],
+    ])('FE-REC-09: the recovery stops when %s', (_label, error, leave) => {
+      connect(true);
+      emitWebrtcState('failed');
+      leave();
+      vi.advanceTimersByTime(RECOVERY_TIMEOUT_MS * 2);
+      expect(attempts()).toBe(1);
+      expect(state()).toMatchObject({ pairState: 'idle', error, reconnecting: false, showReconnecting: false });
+
+      // The answer to a signal that was already on its way does not hide the reason.
+      emitServerMessage({ type: 'error', code: 'NOT_PAIRED', message: 'not paired' });
+      expect(state().error).toBe(error);
+    });
+
+    it('FE-REC-10: an invalid description ends only that attempt', () => {
+      connect(true);
+      emitWebrtcState('failed');
+      emitWebrtcError(new Error('Invalid SDP'));
+      expectKept();
+      expect(attempts()).toBe(1);
+      vi.advanceTimersByTime(RECOVERY_ATTEMPT_MS);
+      expect(attempts()).toBe(2);
+    });
+
+    it('FE-REC-11: channels that close before the first connection do not start a recovery', () => {
+      emitServerMessage({ type: 'pair_accepted', peerId: 'b', peerDisplayName: 'Blue Mango#774105', initiator: true, pairToken: 't' });
+      emitChannelsClosed();
+      expect(state().reconnecting).toBe(false);
+      emitWebrtcState('failed');
+      expect(state()).toMatchObject({ pairState: 'idle', error: 'p2pFailed' });
+      expect(attempts()).toBe(0);
+    });
+
+    it('FE-REC-12: a silent socket is replaced once per recovery', () => {
+      connect(false);
+      emitWebrtcState('failed');
+      vi.advanceTimersByTime(RECOVERY_SILENCE_MS - 1);
+      expect(replaceSocket).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(replaceSocket).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(RECOVERY_SILENCE_MS * 4);
+      expect(replaceSocket).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['a signal', () => peerSignal('offer')],
+      ['pair_resumed', () => emitServerMessage({ type: 'pair_resumed', peerId: 'b', peerDisplayName: 'Blue Mango#774105' })],
+    ])('FE-REC-13: %s shows that the socket works', (_label, receive) => {
+      connect(false);
+      emitWebrtcState('failed');
+      receive();
+      vi.advanceTimersByTime(RECOVERY_SILENCE_MS * 2);
+      expect(replaceSocket).not.toHaveBeenCalled();
+    });
+
+    it('FE-REC-14: the notice appears after 1 s and a shorter interruption never shows it', () => {
+      connect(true);
+      emitWebrtcState('disconnected');
+      expect(state()).toMatchObject({ reconnecting: true, showReconnecting: false });
+      vi.advanceTimersByTime(RECONNECTING_NOTICE_DELAY_MS - 1);
+      emitWebrtcState('connected');
+      vi.advanceTimersByTime(RECONNECTING_NOTICE_DELAY_MS);
+      expect(state()).toMatchObject({ reconnecting: false, showReconnecting: false });
+
+      emitWebrtcState('disconnected');
+      vi.advanceTimersByTime(RECONNECTING_NOTICE_DELAY_MS);
+      expect(state().showReconnecting).toBe(true);
+    });
   });
 });
